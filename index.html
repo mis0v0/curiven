@@ -61,23 +61,48 @@ let profile=null,view=null,storageOk=true;const loadNotices=[];
 let access='pending',hasLock=false,baseRaw=null,waitingTurn=false; // baseRaw: exact stored records string this tab last read/wrote
 const inflight=new Map(),genError=new Map(); // 'gen:<id>'|'fb:<id>' -> AbortController ; lessonId -> message
 function store(){try{return window.localStorage}catch{return null}}
-function canWrite(){return access==='writer'||access==='solo'}
+function canWrite(){return (access==='writer'&&!!releaseGate)||access==='solo'}
 function persist(){if(!canWrite())return false;const r=R.writeRecords(store(),data,baseRaw);
  if(r.ok){baseRaw=r.raw;data.rev=r.rev;storageOk=true;return true}
  if(r.reason==='conflict'){enterConflict();return false}
- if(storageOk&&store())toast('브라우저 저장에 실패했어요. 설정 → 데이터에서 백업을 저장해 주세요.'+(window.CuriBackup?.readPoint(store()).status==='ok'?' 복구 지점이 공간을 차지하고 있다면, 백업을 저장한 뒤 복구 지점을 지우면 공간이 생길 수 있어요.':''));storageOk=false;return false}
+ if(storageOk&&store())toast('브라우저 저장에 실패했어요. 설정 → 데이터에서 백업을 저장해 주세요.'+(window.CuriBackup?.readPoint(store()).status==='present'?' 복구 지점이 공간을 차지하고 있다면, 백업을 저장한 뒤 복구 지점을 지우면 공간이 생길 수 있어요.':''));storageOk=false;return false}
 function abortAll(){for(const c of inflight.values())c.abort();inflight.clear();busy=false}
 function enterConflict(){if(access==='conflict')return;abortAll();access='conflict';closeSettings(true);render()}
 function reloadFromStorage(){const s=store(),r=R.readRecords(s);if(r.status==='ok'){data=r.data;baseRaw=r.raw}else if(r.status==='empty'){data={lessons:[],active:null};baseRaw=null}const p=P.readProfile(s);if(p.status==='ok')profile=p.profile}
 function latestProfile(){const r=P.readProfile(store());if(r.status==='ok')profile=r.profile;return profile}
-function grantWriter(){hasLock=true;reloadFromStorage();access='writer'}
+/* Write gate (M2). LOCK says which tab may write, but it can be taken over (steal) and the previous holder learns that
+   only asynchronously, while each tab reads its own, possibly lagging, view of localStorage. So the writing tab also
+   holds GATE (never stolen) for as long as it may write. It gives GATE up only after it has stopped writing
+   (access is no longer 'writer') and has published, as the name of a briefly held lock, the SHA-256 of the stored
+   values as it last saw them. A tab taking over waits for GATE, then until its own view shows those values; if it
+   cannot see them in time it opens the conflict card instead of writing. This excludes cooperating CURIVEN tabs only:
+   it does not protect against other programs or manual edits of browser storage. */
+const GATE='curiven-write-gate',HANDOVER='curiven-handover:';
+let releaseGate=null,handing=false,gateProblem='';
+function storedValues(){const s=store();try{return JSON.stringify([s.getItem(KEY),s.getItem(P.PROFILE_KEY),s.getItem(window.CuriBackup.RP_KEY)])}catch{return null}}
+function takeGate(){return new Promise((ok,bad)=>{navigator.locks.request(GATE,()=>{ok();return new Promise(r=>{releaseGate=r})}).catch(bad)})}
+async function handoverSeen(){let q;try{q=await navigator.locks.query()}catch{return false}
+ const last=(q.held||[]).map(l=>l.name).filter(n=>n.startsWith(HANDOVER)).sort().at(-1);if(!last)return true;
+ const want=last.slice(last.lastIndexOf(':')+1);
+ for(let i=0;i<60;i++){const v=storedValues();if(v!=null&&await window.CuriBackup.sha256Hex(v)===want)return true;await new Promise(r=>setTimeout(r,50))}
+ return false}
+async function handOver(){const rel=releaseGate;if(!rel)return;releaseGate=null;
+ try{const v=storedValues();if(v!=null){const name=HANDOVER+String(Date.now()).padStart(15,'0')+':'+await window.CuriBackup.sha256Hex(v);
+  await new Promise(ok=>navigator.locks.request(name,{ifAvailable:true},()=>{ok();return new Promise(r=>setTimeout(r,5000))}).catch(ok))}}
+ finally{rel()}}
+/** Called while holding LOCK: become the writer only after the previous writer handed over GATE. */
+async function grantWriter(){hasLock=true;handing=true;gateProblem='';if(access==='writer')access='reader';
+ try{if(!releaseGate)await takeGate()}catch{handing=false;gateProblem='탭 사이 잠금을 얻지 못해 이 탭은 읽기 전용으로 열었어요. 새로고침해 보세요.';access='reader';render();return}
+ const seen=await handoverSeen();handing=false;
+ if(!hasLock){handOver();return}
+ reloadFromStorage();access=seen?'writer':'conflict';render()}
 // Text typed in this tab but not yet saved when another tab takes over is shown on the read-only card, never silently dropped.
 let orphanInputs=[];for(const root of ['#main','#settingsBody'])$(root).addEventListener('input',e=>{if(e.target.matches('textarea,input'))e.target.dataset.dirty='1'});
 // Settings are closed when this tab stops being the writer, so the read-only / conflict card is never hidden behind the dialog.
-function lostLock(){hasLock=false;abortAll();if(access!=='reader'){orphanInputs=[...document.querySelectorAll('#main [data-dirty], #settingsBody [data-dirty]')].map(el=>el.value.trim()).filter(Boolean);pendingDraft=null;access='reader';closeSettings(true);render()}waitTurn()}
-function waitTurn(){if(waitingTurn)return;waitingTurn=true;navigator.locks.request(LOCK,()=>{waitingTurn=false;grantWriter();render();return new Promise(()=>{})}).catch(()=>{waitingTurn=false;lostLock()})}
+function lostLock(){hasLock=false;abortAll();if(access!=='reader'){orphanInputs=[...document.querySelectorAll('#main [data-dirty], #settingsBody [data-dirty]')].map(el=>el.value.trim()).filter(Boolean);pendingDraft=null;access='reader';closeSettings(true);render()}handOver();waitTurn()}
+function waitTurn(){if(waitingTurn)return;waitingTurn=true;navigator.locks.request(LOCK,()=>{waitingTurn=false;grantWriter();return new Promise(()=>{})}).catch(()=>{waitingTurn=false;lostLock()})}
 function claim(steal=false){if(!navigator.locks){access='solo';return Promise.resolve()}
- return new Promise(ready=>{navigator.locks.request(LOCK,steal?{steal:true}:{ifAvailable:true},lock=>{if(!lock){access='reader';ready();waitTurn();return}grantWriter();ready();return new Promise(()=>{})}).catch(()=>{ready();lostLock()})})}
+ return new Promise(ready=>{navigator.locks.request(LOCK,steal?{steal:true}:{ifAvailable:true},lock=>{if(!lock){access='reader';ready();waitTurn();return}grantWriter().then(ready);return new Promise(()=>{})}).catch(()=>{ready();lostLock()})})}
 function saveProfile(next,{keepTime=false}={}){if(!canWrite())return 'readonly';const s=store(),stored=P.readProfile(s);
  // Never overwrite a profile saved elsewhere since this tab last read it.
  if(stored.status==='ok'&&!(profile&&stored.profile.updatedAt===profile.updatedAt&&P.sameProfile(stored.profile,profile))){profile=stored.profile;return 'conflict'}
@@ -104,11 +129,11 @@ function queueDraft(id,text){pendingDraft={id,text};clearTimeout(draftTimer);dra
 function flushDraft(){clearTimeout(draftTimer);const p=pendingDraft;pendingDraft=null;if(!p||!canWrite())return;const l=data.lessons.find(x=>x.id===p.id);if(!l)return;
  const unsent=p.text.trim()&&p.text!==(l.drafts.at(-1)?.text||'');if(unsent)l.draftInProgress={text:p.text,at:Date.now()};else if(l.draftInProgress)delete l.draftInProgress;else return;persist()}
 addEventListener('pagehide',flushDraft);document.addEventListener('visibilitychange',()=>{if(document.hidden)flushDraft()});
-function readerCard(m){const c=panel(m,'다른 탭에서 CURIVEN을 사용하고 있어요');c.id='readerCard';c.append(E('p','sub','기록이 서로 덮어써 사라지지 않도록, 학습은 한 번에 한 탭에서만 이어갈 수 있어요. 이 탭은 저장된 최신 기록을 보여 주기만 해요.'),E('div','info',`저장된 탐험 기록 ${data.lessons.length}개`));if(profile){const pr=E('p','hint',`프로필: ${P.summary(profile)}`);pr.id='readerProfile';c.append(pr)}
+function readerCard(m){const c=panel(m,'다른 탭에서 CURIVEN을 사용하고 있어요');c.id='readerCard';if(handing||gateProblem){const h=E('p','msg',gateProblem||'다른 탭이 저장을 마무리하기를 기다리고 있어요. 끝나면 이 탭에서 이어서 할 수 있어요.');h.id='handoverNote';c.append(h)}c.append(E('p','sub','기록이 서로 덮어써 사라지지 않도록, 학습은 한 번에 한 탭에서만 이어갈 수 있어요. 이 탭은 저장된 최신 기록을 보여 주기만 해요.'),E('div','info',`저장된 탐험 기록 ${data.lessons.length}개`));if(profile){const pr=E('p','hint',`프로필: ${P.summary(profile)}`);pr.id='readerProfile';c.append(pr)}
  if(orphanInputs.length){const o=E('div','msg');o.id='orphanInputs';o.append(E('strong','','이 탭에서 저장되지 않은 입력이에요. 필요하면 복사해 두세요.'));for(const v of orphanInputs)o.append(E('div','old',v));c.append(o)}
  const row=E('div','actions');row.append(button('이 탭에서 계속하기',()=>claim(true).then(render)));c.append(row,E('p','hint spaced','이 탭에서 계속하면 다른 탭은 읽기 전용으로 바뀌어요. 다른 탭을 닫으면 이 탭이 자동으로 이어받아요.'))}
 function conflictCard(m){const c=panel(m,'다른 곳에서 기록이 바뀌었어요');c.id='conflictCard';c.append(E('p','sub','이 탭이 마지막으로 읽은 뒤 저장된 기록이 바뀌어서, 덮어쓰지 않도록 이 탭의 마지막 변경은 저장하지 않았어요.'),E('div','msg','최신 기록을 불러오기 전에 설정 → 데이터에서 백업을 저장하면 이 탭에 남아 있는 내용을 파일로 보관할 수 있어요.'));
- const row=E('div','actions');row.append(button('최신 기록 불러오기',()=>{reloadFromStorage();access=!navigator.locks?'solo':hasLock?'writer':'reader';if(access==='reader')waitTurn();render()}));c.append(row)}
+ const row=E('div','actions');row.append(button('최신 기록 불러오기',()=>{reloadFromStorage();access=!navigator.locks?'solo':hasLock&&releaseGate?'writer':'reader';if(access==='reader'&&!hasLock)waitTurn();render()}));c.append(row)}
 /* Text the learner typed but has not saved survives any re-render of the same screen (status polling, settings,
    a lesson arriving): fields are matched by id, and only when the lesson and stage are unchanged. */
 /* A re-render (feedback arriving, status polling) keeps keyboard focus and the caret where the learner left them:
@@ -121,7 +146,11 @@ function openFolds(){return {active:data.active,stage:current()?.stage,ids:[...d
 function restoreFolds(k){if(!k||k.active!==data.active||k.stage!==current()?.stage)return;for(const [id,o] of k.ids){const d=document.getElementById(id);if(d&&d.closest('#main')&&d.open!==o)d.open=o}}
 function unsentInputs(){return {active:data.active,stage:current()?.stage,fields:[...document.querySelectorAll('#main [data-dirty][id]')].filter(el=>'value' in el).map(el=>[el.id,el.value])}}
 function restoreInputs(k){if(!k||k.active!==data.active||k.stage!==current()?.stage)return;for(const [id,v] of k.fields){const el=document.getElementById(id);if(el&&el.closest('#main')&&!el.dataset.dirty&&el.value!==v){el.value=v;el.dataset.dirty='1';el.dispatchEvent(new Event('input',{bubbles:true}))}}}
-function render(){flushDraft();const keep=unsentInputs(),had=focusWithin(),folds=openFolds(),l=current(),stage=l?l.stage:0;$('#nav').replaceChildren(...steps.map(([name,desc],i)=>{const b=button(`${i+1}. ${name}`,()=>{l.stage=i;persist();render()},'navitem'+(l&&stage===i?' active':''));b.disabled=!l||i>l.maxStage;return b}));const m=$('#main');m.replaceChildren();notices(m);layoutFor(l,stage);if(access==='reader'||access==='pending')readerCard(m);else if(access==='conflict')conflictCard(m);else if(!profile)onboarding(m);else if(!l)homeHero(m);else if(stage===0)(l.lesson?home(m,l):preparePanel(m,l));else if(stage===1)story(m,l);else if(stage===2)practice(m,l);else if(stage===3)technical(m,l);else if(stage===4)explain(m,l);else done(m,l);if(l?.material&&l.lesson&&(stage===1||stage===2)&&access!=='reader'&&access!=='conflict'){const card=m.querySelector('section.card');if(card)materialViewer(card,l)}if(l&&l.lesson&&stage>=1&&!view&&profile&&canWrite())mountHelp(m,l);restoreInputs(keep);restoreFolds(folds);refocus(had);graph(l);journal(l);const viewer=document.getElementById("atlasMiniBtn");if(viewer){viewer.disabled=!(l&&l.lesson)&&!data.lessons.some(x=>x.complete&&x.lesson)}}
+function render(){flushDraft();const keep=unsentInputs(),had=focusWithin(),folds=openFolds(),l=current(),stage=l?l.stage:0;$('#nav').replaceChildren(...steps.map(([name,desc],i)=>{const b=button(`${i+1}. ${name}`,()=>{l.stage=i;persist();render()},'navitem'+(l&&stage===i?' active':''));b.disabled=!l||i>l.maxStage;return b}));const m=$('#main');m.replaceChildren();notices(m);layoutFor(l,stage);let broken=null;try{if(access==='reader'||access==='pending')readerCard(m);else if(access==='conflict')conflictCard(m);else if(!profile)onboarding(m);else if(!l)homeHero(m);else if(stage===0)(l.lesson?home(m,l):preparePanel(m,l));else if(stage===1)story(m,l);else if(stage===2)practice(m,l);else if(stage===3)technical(m,l);else if(stage===4)explain(m,l);else if(stage===5)done(m,l);else throw Error('unknown stage');if(l?.material&&l.lesson&&(stage===1||stage===2)&&access!=='reader'&&access!=='conflict'){const card=m.querySelector('section.card');if(card)materialViewer(card,l)}if(l&&l.lesson&&stage>=1&&!view&&profile&&canWrite())mountHelp(m,l)}catch(e){broken=e}if(broken){m.replaceChildren();notices(m);damagedCard(m,l,broken)}restoreInputs(keep);restoreFolds(folds);refocus(had);for(const f of [()=>graph(broken?null:l),()=>journal(l)])try{f()}catch(e){console.error('CURIVEN: render part failed',e)}const viewer=document.getElementById("atlasMiniBtn");if(viewer){viewer.disabled=!(l&&l.lesson)&&!data.lessons.some(x=>x.complete&&x.lesson)}}
+/** A record the page cannot show (damaged or from an unknown format): said plainly; the record itself is not changed. */
+function damagedCard(m,l,err){console.error('CURIVEN: cannot render exploration',err);const c=panel(m,'이 탐험을 화면에 표시할 수 없어요');c.id='damagedCard';
+ c.append(E('p','sub','저장된 기록의 일부가 이 화면에 필요한 형식이 아니에요. 기록은 바꾸거나 지우지 않았어요.'),E('p','hint','설정 → 데이터에서 백업을 저장해 두면 이 기록을 파일로 보관할 수 있어요.'));
+ const row=E('div','actions');if(canWrite()&&l)row.append(button('다른 탐험 고르기',()=>{data.active=null;persist();render()}));row.append(button('설정 → 데이터',()=>openSettings('data'),'btn secondary'));c.append(row)}
 function panel(m,title,eyebrow=''){const c=E('section','card');if(eyebrow)c.append(E('div','eyebrow',eyebrow));c.append(E('h2','',title));m.append(c);return c}
 /** A learning stage: the stable stage label, the exploration it belongs to, and the stage heading (shared copy rules, copy.js). */
 function stagePanel(m,l,stage,{heading,sub,context=true}={}){const sc=C.stageCopy(stage,l.lesson),c=E('section','card stage');c.dataset.stage=String(stage);
@@ -402,9 +431,10 @@ $('#atlasMiniBtn').onclick=()=>{const l=current()?.lesson?current():data.lessons
 /** Step 1 of a restore: read and check the file, compare it with the stored records. Changes nothing. */
 async function previewRestore(file){restoreSession=null;
  if(!canWrite())throw Error('이 탭은 읽기 전용이에요. 학습 중인 탭에서 가져오거나 ‘이 탭에서 계속하기’를 눌러 주세요.');
+ if(access!=='writer')throw Error('이 브라우저는 탭 사이 잠금(Web Locks)을 지원하지 않아 복원할 수 없어요. 백업 저장은 할 수 있어요. 지금 기록은 바뀌지 않았어요.');
  if(!storageOk||!store())throw Error('브라우저 저장소를 쓸 수 없어 복원 지점을 만들 수 없어요. 지금 기록은 바뀌지 않았어요.');
- // A new restore replaces the recovery point; never while the last undo still has a key to put back.
- if((await BK.recoveryState(store(),P.PROFILE_KEY)).state==='retry_required')throw Error('이전 복원의 되돌리기가 아직 끝나지 않았어요. ‘복구 지점’의 ‘되돌리기 다시 시도’를 먼저 해 주세요. 지금 기록은 바뀌지 않았어요.');
+ // A new restore replaces the recovery point: never while anything in it may still be needed (checked again at commit).
+ const prior=await BK.pointReplaceable(store(),P.PROFILE_KEY);if(!prior.ok)throw Error(pointPendingMsg(prior.state));
  const name=String(file?.name||'').slice(0,120);
  if(!(file?.size>=0)||file.size>BK.LIMITS.fileBytes)return restoreSession={name,check:{status:'blocked',problems:[{message:'파일이 너무 커요. CURIVEN 백업은 25MB 이하예요.'}],warnings:[]}};
  flushDraft();const check=await BK.inspect(await file.text());
@@ -414,23 +444,32 @@ async function previewRestore(file){restoreSession=null;
  if(check.status==='blocked')return restoreSession={name,check};
  const d=BK.diff(rec.data.lessons,check.incoming.lessons);
  return restoreSession={name,check,diff:d,baseRaw:rec.raw??null,base:rec.data,profilePlan:P.planImport(profile,check.incoming.profile)}}
+const writeGuard=()=>access==='writer'&&hasLock&&!!releaseGate;
+function pointPendingMsg(state){return '새 복원을 시작하지 않았어요. '+({
+ applied:'마지막 복원 전의 기록이나 프로필 일부가 복구 지점에만 남아 있어요. 새로 복원하면 그 복구 지점이 바뀌어요. 먼저 ‘복원 전으로 되돌리기’를 하거나, 복구 지점을 파일로 받은 뒤 지워 주세요.',
+ retry_required:'이전 되돌리기가 끝나지 않았어요. ‘복구 지점’의 ‘되돌리기 다시 시도’로 자동으로 마무리할 수 있어요.',
+ partial_conflict:'이전 되돌리기가 다른 곳의 변경 때문에 멈춘 상태라 직접 판단이 필요해요. 복구 지점을 파일로 받아 두고, 필요 없으면 지운 뒤 새로 복원하세요.',
+ conflict:'이전 되돌리기가 다른 곳의 변경 때문에 멈춘 상태라 직접 판단이 필요해요. 복구 지점을 파일로 받아 두고, 필요 없으면 지운 뒤 새로 복원하세요.',
+ changed:'마지막 복원 뒤 기록이 바뀌어 자동으로 되돌릴 수는 없지만, 복구 지점에 복원 전 기록이 남아 있어요. 복구 지점을 파일로 받아 두고 지운 뒤 새로 복원하세요.',
+ corrupt:'복구 지점이 손상됐거나 확인할 수 없어 자동으로는 쓰지 않아요. 원본을 파일로 받아 두고 지운 뒤 새로 복원하세요.'}[state]||'복구 지점을 확인할 수 없어요.')+' 지금 기록은 바뀌지 않았어요.'}
 /** Step 2: after the learner's confirmation. choices: {id:'backup'} per conflict; takeProfile for a differing profile. */
 async function commitRestore(choices={},{takeProfile=false}={}){const s=restoreSession;restoreSession=null;
  if(!s||!s.diff||s.diff.blocked)return {ok:false,error:'복원할 내용이 없어요. 파일을 다시 선택해 주세요.'};
- if(!canWrite())return {ok:false,error:'이 탭은 읽기 전용이라 복원하지 않았어요. 지금 기록은 바뀌지 않았어요.'};
+ if(!writeGuard())return {ok:false,error:'이 탭은 지금 기록을 쓸 수 없어 복원하지 않았어요. 지금 기록은 바뀌지 않았어요.'};
  abortAll();flushDraft();
  const m=BK.merge(s.base,s.diff,choices,s.check.incoming.active),plan=s.profilePlan;
  const nextProfile=plan.action==='restore'||(plan.action==='overwrite'&&takeProfile)?plan.incoming:null;
  let profileRaw=null;try{profileRaw=store().getItem(P.PROFILE_KEY)}catch{}
- const r=await BK.commit(store(),{baseRaw:s.baseRaw,next:m.next,profileRaw,profileChanges:!!nextProfile});
- if(!r.ok){const why={changed:'준비하는 동안 기록이 바뀌었어요.',no_space:'브라우저 저장 공간이 부족해 복구 지점을 만들 수 없었어요. ‘백업 저장’으로 지금 기록을 파일로 받아 두세요.',
+ const r=await BK.commit(store(),{baseRaw:s.baseRaw,next:m.next,profileRaw,profileChanges:!!nextProfile,profileKey:P.PROFILE_KEY,guard:writeGuard});
+ if(!r.ok&&r.reason==='point_pending')return {ok:false,error:pointPendingMsg(r.state),reason:r.reason};
+ if(!r.ok){const why={lock_lost:'다른 탭이 이어받아 복원을 멈췄어요.',changed:'준비하는 동안 기록이 바뀌었어요.',no_space:'브라우저 저장 공간이 부족해 복구 지점을 만들 수 없었어요. ‘백업 저장’으로 지금 기록을 파일로 받아 두세요.',
    write_failed:'브라우저가 저장을 거부했어요(저장 공간 부족일 수 있어요).',unavailable:'브라우저 저장소를 쓸 수 없어요.',
    verify_failed:r.rolledBack?'저장한 내용을 확인하지 못해 원래 기록으로 되돌렸어요.':'저장한 내용을 확인하지 못했어요. 아래 복구 지점에서 이전 기록을 받을 수 있어요.'}[r.reason]||'복원하지 못했어요.';
   if(r.reason==='changed')reloadFromStorage();
   return {ok:false,error:why+(r.reason==='verify_failed'&&!r.rolledBack?'':' 지금 기록은 바뀌지 않았어요.'),reason:r.reason}}
  data=r.data;baseRaw=r.raw;storageOk=true;
  const profileResult=nextProfile?saveProfile(nextProfile,{keepTime:true}):null;
- if(nextProfile){let after=null;if(profileResult==='ok')try{after=store().getItem(P.PROFILE_KEY)}catch{}BK.notePointProfile(store(),after)}
+ if(nextProfile){let after=null;if(profileResult==='ok')try{after=store().getItem(P.PROFILE_KEY)}catch{}await BK.notePointProfile(store(),after,writeGuard)}
  render();return {ok:true,added:m.added,replaced:m.replaced.length,total:m.next.lessons.length,profileResult}}
 /** Undoes the last restore key by key (records, then profile); repeatable. Returns BK.undo's outcome plus a message. */
 const UNDO_MSG={completed:'복원 전 상태로 되돌렸어요.',
@@ -438,13 +477,19 @@ const UNDO_MSG={completed:'복원 전 상태로 되돌렸어요.',
  partial_conflict:'학습 기록은 복원 전으로 되돌렸어요. 프로필은 그 사이 다른 곳에서 바뀌어 덮어쓰지 않고 그대로 두었어요.',
  retry:'되돌리지 못했어요(저장 공간 부족일 수 있어요). 아무것도 바뀌지 않았고 다시 시도할 수 있어요.',
  conflict:'다른 탭이나 창에서 기록이 바뀌어 되돌리기를 멈췄어요. 그 변경은 그대로 두었어요.',
- unavailable:'지금은 되돌릴 수 있는 상태가 아니에요. 지금 기록은 바뀌지 않았어요.'};
-async function undoRestore(){if(!canWrite())return {ok:false,outcome:'unavailable',error:'이 탭은 읽기 전용이에요. 지금 기록은 바뀌지 않았어요.'};abortAll();flushDraft();
+ unavailable:'지금은 되돌릴 수 있는 상태가 아니에요. 지금 기록은 바뀌지 않았어요.',
+ lock_lost:'다른 탭이 이어받아 되돌리기를 멈췄어요. 이어서 하려면 그 탭의 설정 → 데이터 → 복구 지점을 확인해 주세요. 복구 지점은 그대로 있어요.'};
+async function undoRestore(){if(!writeGuard())return {ok:false,outcome:'unavailable',error:'이 탭은 지금 기록을 쓸 수 없어요(읽기 전용이거나 탭 사이 잠금을 쓸 수 없음). 지금 기록은 바뀌지 않았어요.'};abortAll();flushDraft();
  if((()=>{try{return store().getItem(KEY)}catch{return undefined}})()!==baseRaw){enterConflict();return {ok:false,outcome:'conflict',error:UNDO_MSG.conflict}}
- const r=await BK.undo(store(),P.PROFILE_KEY);
+ const r=await BK.undo(store(),P.PROFILE_KEY,{guard:writeGuard});
+ if(r.reason==='lock_lost'){if(r.wrote?.records||r.wrote?.profile)reloadFromStorage();render();return {...r,error:UNDO_MSG.lock_lost,message:UNDO_MSG.lock_lost}}
  if(r.wrote?.records||r.wrote?.profile){reloadFromStorage();if(P.readProfile(store()).status==='empty')profile=null;render()}
  return {...r,error:r.ok?null:UNDO_MSG[r.outcome],message:UNDO_MSG[r.outcome]}}
-async function downloadRecoveryPoint(){const p=BK.readPoint(store());if(p.status!=='ok')return false;const b=await BK.pointBackup(p.point,P.VERSION);downloadText(b.text,'curiven-recovery-point.json');return true}
+/** A verified point downloads as a backup file; an unverifiable one only as its stored text, unchanged and unchecked. */
+async function downloadRecoveryPoint(){const p=await BK.loadPoint(store());
+ if(p.status==='ok'){const b=await BK.pointBackup(p.point,P.VERSION);downloadText(b.text,'curiven-recovery-point.json');return 'backup'}
+ if(p.status==='corrupt'){downloadText(p.raw,'curiven-recovery-point-unverified.json');return 'raw'}
+ return false}
 /* Changes made by other tabs (D1/D8). Read-only tabs mirror them. A writing tab should never see its
    records change underneath it; if it does, it stops writing (conflict) instead of overwriting.
    Profile changes are applied without re-rendering an open form, so unsaved input is never replaced. */

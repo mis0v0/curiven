@@ -14,7 +14,11 @@ class Mem{
  removeItem(k){this.m.delete(k)}
  fail(k){this.failing.add(k);return this}
 }
-const lesson=(id,extra={})=>({id,topic:'주제 '+id,question:'질문 '+id,stage:5,maxStage:5,lesson:null,prediction:'',scenarios:[],drafts:[{text:'내 설명 '+id,at:1,feedback:null}],feedback:null,events:[],createdAt:1,updatedAt:2,complete:true,...extra});
+/** Minimal synthetic lesson material that satisfies what the page needs to render every stage (index.html normalizeLesson). */
+const MATERIAL={title:'합성 학습 자료',story:'이야기',prediction:'무엇이 일어날까요?',explainPrompt:'설명해 보세요.',
+ concepts:[{id:'k1',name:'개념 1',description:'설명 1'},{id:'k2',name:'개념 2',description:'설명 2'}],
+ scenarios:[{title:'실험',question:'질문',options:['가','나'],answerIndex:0,reason:'이유'}],technical:[],connections:[]};
+const lesson=(id,extra={})=>({id,topic:'주제 '+id,question:'질문 '+id,stage:5,maxStage:5,lesson:MATERIAL,prediction:'',scenarios:[],drafts:[{text:'내 설명 '+id,at:1,feedback:null}],feedback:null,events:[],createdAt:1,updatedAt:2,complete:true,...extra});
 const PROFILE={version:1,interests:['독서'],nickname:'',meaning:'',approach:'mixed',depth:'beginner',createdAt:1,updatedAt:1};
 function seeded(lessons,active=null){const s=new Mem(),w=R.writeRecords(s,{lessons,active},null);assert.ok(w.ok);return s}
 async function fileOf(lessons,{active=null,profile=PROFILE}={}){return (await B.buildBackup({data:{lessons,active,rev:7},profile,profileVersion:1,now:new Date('2026-12-21T00:00:00Z')})).text}
@@ -171,10 +175,12 @@ test('15 after restore: count and content verified; undo is exact; changed-since
  // The learner keeps working → undo must refuse (it would drop that work); the point can still be downloaded.
  const w=R.writeRecords(s,{...R.readRecords(s).data,lessons:[...ls,lesson('d')]},s.getItem(R.KEY));assert.ok(w.ok);
  assert.equal((await B.recoveryState(s)).state,'changed');assert.equal((await B.undo(s,'p')).ok,false);assert.equal(s.getItem(R.KEY),w.raw);
- const file=await B.pointBackup(B.readPoint(s).point,1);const c=await B.inspect(file.text);
+ const file=await B.pointBackup((await B.loadPoint(s)).point,1);const c=await B.inspect(file.text);
  assert.equal(c.status,'ok');assert.deepEqual(c.incoming.lessons,mine,'recovery point = the pre-restore records');
- // Merging the recovery point back in keeps the later work and adds nothing destructive.
- const back=await restore(s,file.text);assert.equal(back.merge.added,0);assert.ok(R.readRecords(s).data.lessons.some(l=>l.id==='d'));
+ // A new restore is refused while this point is still the only copy of the pre-restore records (P1-C)…
+ const refused=await restore(s,file.text);assert.equal(refused.result.ok,false);assert.equal(refused.result.reason,'point_pending');assert.equal(s.getItem(R.KEY),w.raw);
+ // …and works once the learner has kept it as a file and removed it. Merging it back keeps the later work.
+ assert.ok(B.clearPoint(s));const back=await restore(s,file.text);assert.equal(back.result.ok,true);assert.equal(back.merge.added,0);assert.ok(R.readRecords(s).data.lessons.some(l=>l.id==='d'));
  assert.notEqual(s.getItem(R.KEY),before);
 });
 
@@ -193,18 +199,18 @@ test('legacy backups without a checksum are accepted with a warning; undo restor
  const s=seeded([lesson('z')]);s.setItem('profile-key','{"old":true}');
  const rec=R.readRecords(s),m=B.merge(rec.data,B.diff(rec.data.lessons,c.incoming.lessons));
  const r=await B.commit(s,{baseRaw:rec.raw,next:m.next,profileRaw:s.getItem('profile-key'),profileChanges:true});assert.ok(r.ok);
- s.setItem('profile-key','{"new":true}');assert.ok(B.notePointProfile(s,'{"new":true}'));
+ s.setItem('profile-key','{"new":true}');assert.ok(await B.notePointProfile(s,'{"new":true}'));
  const u=await B.undo(s,'profile-key');assert.equal(u.ok,true);assert.equal(u.outcome,'completed');assert.equal(s.getItem('profile-key'),'{"old":true}');
  // Same again, but the learner edits the profile after the restore: undo returns the records and keeps that edit.
  const t=seeded([lesson('z')]);t.setItem('profile-key','{"old":true}');const tr=R.readRecords(t),tb=tr.raw;
  assert.ok((await B.commit(t,{baseRaw:tb,next:B.merge(tr.data,B.diff(tr.data.lessons,c.incoming.lessons)).next,profileRaw:'{"old":true}',profileChanges:true})).ok);
- t.setItem('profile-key','{"new":true}');B.notePointProfile(t,'{"new":true}');t.setItem('profile-key','{"edited later":true}');
+ t.setItem('profile-key','{"new":true}');await B.notePointProfile(t,'{"new":true}');t.setItem('profile-key','{"edited later":true}');
  const v=await B.undo(t,'profile-key');assert.equal(v.ok,false,'a partial undo is not reported as success');assert.equal(v.outcome,'partial_conflict');
  assert.equal(t.getItem('profile-key'),'{"edited later":true}');assert.equal(t.getItem(R.KEY),tb);
 });
 
 test('hostile content: __proto__ keys stay data, scripts stay text, no prototype pollution',async()=>{
- const text='{"format":"curiven-v01","__proto__":{"polluted":1},"lessons":[{"id":"p","__proto__":{"polluted":2},"topic":"<img src=x onerror=alert(1)>","constructor":{"prototype":{"polluted":3}}}]}';
+ const text='{"format":"curiven-v01","__proto__":{"polluted":1},"lessons":[{"id":"p","stage":0,"__proto__":{"polluted":2},"topic":"<img src=x onerror=alert(1)>","constructor":{"prototype":{"polluted":3}}}]}';
  const c=await B.inspect(text);assert.equal(c.status,'legacy');
  const s=new Mem(),rec=R.readRecords(s),m=B.merge(rec.data,B.diff(rec.data.lessons,c.incoming.lessons));
  assert.ok((await B.commit(s,{baseRaw:null,next:m.next})).ok);
@@ -242,7 +248,7 @@ async function restoredWithProfile(){
  const s=new Disk();assert.ok(R.writeRecords(s,{lessons:[lesson('a')],active:'a'},null).ok);s.setItem(PK,OLD);const before=s.getItem(R.KEY);
  const rec=R.readRecords(s),m=B.merge(rec.data,B.diff(rec.data.lessons,[lesson('b')]));
  const r=await B.commit(s,{baseRaw:rec.raw,next:m.next,profileRaw:OLD,profileChanges:true});assert.ok(r.ok);
- s.setItem(PK,NEW);assert.ok(B.notePointProfile(s,NEW));
+ s.setItem(PK,NEW);assert.ok(await B.notePointProfile(s,NEW));
  assert.equal((await B.recoveryState(s,PK)).state,'applied');
  return {s,before,after:r.raw};
 }
@@ -274,7 +280,7 @@ test('U4 browser closed right after the records write: next run re-judges from s
  const {s,before}=await restoredWithProfile();s.crashAfter=R.KEY;
  const u=await B.undo(s,PK);assert.equal(u.ok,false);
  s.dead=false;s.crashAfter=null;                      // reopen
- const p=B.readPoint(s).point;assert.equal(p.undo.records,undefined,'the "records done" note never got written');
+ const p=(await B.loadPoint(s)).point;assert.equal(p.undo.records,undefined,'the "records done" note never got written');
  const st=await state(s);assert.equal(st.state,'retry_required');assert.deepEqual(st.keys,{records:'done',profile:'pending'});
  const n=s.count(R.KEY),v=await B.undo(s,PK);
  assert.equal(v.outcome,'completed');assert.equal(s.count(R.KEY),n);assert.equal(s.getItem(R.KEY),before);assert.equal(s.getItem(PK),OLD);
@@ -284,7 +290,7 @@ test('U5 profile restored but the progress note fails: still judged complete fro
  const {s,before}=await restoredWithProfile();s.crashAfter=PK;
  const u=await B.undo(s,PK);assert.equal(u.outcome,'completed');assert.equal(u.ok,true);
  s.dead=false;s.crashAfter=null;
- assert.equal(B.readPoint(s).point.undo.profile,undefined,'note missing');
+ assert.equal((await B.loadPoint(s)).point.undo.profile,undefined,'note missing');
  assert.equal((await state(s)).state,'completed');
  const n=[s.count(R.KEY),s.count(PK)],v=await B.undo(s,PK);
  assert.equal(v.alreadyDone,true);assert.deepEqual([s.count(R.KEY),s.count(PK)],n,'nothing rewritten');
@@ -346,15 +352,165 @@ test('U10 damaged recovery state: never guessed into a write',async()=>{
  let {s,after}=await restoredWithProfile();s.setItem(B.RP_KEY,'{"version":1,"recordsRaw":');
  let u=await B.undo(s,PK);assert.equal(u.outcome,'unavailable');assert.equal(s.getItem(R.KEY),after);assert.equal(s.getItem(PK),NEW);
  assert.equal((await state(s)).state,'corrupt');
- // b) Damaged progress note: treated as "undo began"; storage decides what is left.
+ // b) Damaged progress note: ownership cannot be judged → no automatic write (P1-B).
  let before;({s,before}=await restoredWithProfile());s.fail(PK);await B.undo(s,PK);s.failing.delete(PK);
- s.setItem(B.RP_KEY,JSON.stringify({...B.readPoint(s).point,undo:'garbage'}));
- assert.equal((await state(s)).state,'retry_required');u=await B.undo(s,PK);assert.equal(u.outcome,'completed');assert.equal(s.getItem(PK),OLD);assert.equal(s.getItem(R.KEY),before);
+ s.setItem(B.RP_KEY,JSON.stringify({...(await B.loadPoint(s)).point,undo:'garbage'}));
+ assert.equal((await state(s)).state,'corrupt');u=await B.undo(s,PK);assert.equal(u.outcome,'unavailable');assert.equal(s.getItem(PK),NEW);assert.equal(s.getItem(R.KEY),before);
  // c) Profile result never noted (closed between the profile save and the note): not provable → left alone.
- ({s,before}=await restoredWithProfile());s.setItem(B.RP_KEY,JSON.stringify({...B.readPoint(s).point,profileAfterRaw:undefined}));
+ ({s,before}=await restoredWithProfile());s.setItem(B.RP_KEY,JSON.stringify({...(await B.loadPoint(s)).point,profileAfterRaw:undefined}));
+ assert.equal((await state(s)).state,'corrupt','an edit that did not re-seal the point is detected');
+ s=new Disk();assert.ok(R.writeRecords(s,{lessons:[lesson('a')],active:'a'},null).ok);s.setItem(PK,OLD);before=s.getItem(R.KEY);
+ {const rec=R.readRecords(s);assert.ok((await B.commit(s,{baseRaw:rec.raw,next:B.merge(rec.data,B.diff(rec.data.lessons,[lesson('b')])).next,profileRaw:OLD,profileChanges:true,profileKey:PK})).ok)}
+ s.setItem(PK,NEW);   // profile saved, then the browser closed before notePointProfile
  assert.equal((await state(s)).keys.profile,'unverified');
  u=await B.undo(s,PK);assert.equal(u.outcome,'partial_conflict');assert.equal(s.getItem(R.KEY),before);assert.equal(s.getItem(PK),NEW);
  // d) No storage for the start note: nothing written at all.
  ({s,after}=await restoredWithProfile());s.fail(B.RP_KEY);u=await B.undo(s,PK);
  assert.equal(u.outcome,'retry');assert.equal(s.getItem(R.KEY),after);assert.equal(s.getItem(PK),NEW);
+});
+
+/* ---------- Critical corrections: recovery-point integrity (P1-B), pending points (P1-C), renderability (P1-D), guard ---------- */
+const snapshot=s=>JSON.stringify([...s.m].sort());
+/** Re-seal an edited point the way only this code would — to model a consistent-looking but wrong point. */
+async function resealed(p){const body=Object.fromEntries(Object.entries(p).filter(([k])=>k!=='seal'));return JSON.stringify({...body,seal:await B.sha256Hex(B.canonical(body))})}
+async function tamper(s,fn,{reseal=false}={}){const p=JSON.parse(s.getItem(B.RP_KEY));fn(p);s.setItem(B.RP_KEY,reseal?await resealed(p):JSON.stringify(p))}
+async function refusesEverything(s,reason){
+ const st=await state(s);assert.equal(st.state,'corrupt');if(reason)assert.equal(st.reason,reason);
+ const snap=snapshot(s),n=[...s.writes.values()].reduce((a,b)=>a+b,0);
+ const u=await B.undo(s,PK);assert.equal(u.ok,false);assert.equal(u.outcome,'unavailable');
+ const rec=R.readRecords(s),c=await B.commit(s,{baseRaw:rec.raw,next:{...rec.data,lessons:[...rec.data.lessons,lesson('zz')]},profileKey:PK});
+ assert.equal(c.reason,'point_pending','a new restore does not replace an unverifiable point');
+ assert.equal(snapshot(s),snap,'records, profile and recovery point byte-identical');assert.equal([...s.writes.values()].reduce((a,b)=>a+b,0),n,'no write attempted');
+}
+
+test('P1-B 8: recordsRaw changed, recordsSha256 kept → no undo, nothing written',async()=>{
+ const {s}=await restoredWithProfile();
+ await tamper(s,p=>{p.recordsRaw=JSON.stringify({lessons:[lesson('x')],active:'x',rev:1})});await refusesEverything(s,'records_checksum');
+ // Even with the record checksum recomputed, the seal no longer matches.
+ const t=(await restoredWithProfile()).s;const raw=JSON.stringify({lessons:[lesson('x')],active:'x',rev:1});
+ await tamper(t,async p=>{});const p=JSON.parse(t.getItem(B.RP_KEY));p.recordsRaw=raw;p.recordsSha256=await B.sha256Hex(raw);t.setItem(B.RP_KEY,JSON.stringify(p));
+ await refusesEverything(t,'seal');
+});
+test('P1-B 9: recordsSha256 not matching the stored bytes',async()=>{
+ const {s}=await restoredWithProfile();await tamper(s,p=>{p.recordsSha256='0'.repeat(64)});await refusesEverything(s,'records_checksum');
+});
+test('P1-B 10: progress metadata edited',async()=>{
+ const {s}=await restoredWithProfile();s.fail(PK);await B.undo(s,PK);s.failing.delete(PK);   // retry_required, with an undo note
+ await tamper(s,p=>{p.undo.startedAt='1999-01-01T00:00:00.000Z'});await refusesEverything(s,'seal');
+});
+test('P1-B 11: undo.records edited — malformed, or "done" contradicting storage even when re-sealed',async()=>{
+ let {s}=await restoredWithProfile();s.fail(PK);await B.undo(s,PK);s.failing.delete(PK);
+ await tamper(s,p=>{p.undo.records='maybe'},{reseal:true});await refusesEverything(s,'progress');
+ ({s}=await restoredWithProfile());   // applied: records still exactly what the restore wrote
+ await tamper(s,p=>{p.undo={startedAt:'2026-12-21T00:00:00.000Z',records:'done'}},{reseal:true});await refusesEverything(s,'inconsistent');
+});
+test('P1-B 12: profile recovery data missing or not matching its checksum',async()=>{
+ let {s}=await restoredWithProfile();await tamper(s,p=>{delete p.profileRaw},{reseal:true});await refusesEverything(s,'fields');
+ ({s}=await restoredWithProfile());await tamper(s,p=>{p.profileRaw='{"version":1,"interests":["바뀜"]}'},{reseal:true});await refusesEverything(s,'profile_checksum');
+ ({s}=await restoredWithProfile());await tamper(s,p=>{p.profileAfterRaw=7},{reseal:true});await refusesEverything(s,'profile');
+});
+test('P1-B 13: fields removed, added, wrong types, old unsealed version, valid JSON with inconsistent content',async()=>{
+ for(const [fn,reason] of [[p=>{delete p.expectedSha256},'fields'],[p=>{delete p.lessonsBefore},'fields'],[p=>{p.extra=1},'fields'],
+  [p=>{p.lessonsAfter='3'},'fields'],[p=>{p.reason='other'},'fields'],[p=>{p.version=1},'unsealed'],[p=>{p.version=3},'version'],[p=>{p.lessonsBefore=5},'records_content']]){
+  const {s}=await restoredWithProfile();await tamper(s,fn,{reseal:true});await refusesEverything(s,reason)}
+ for(const raw of ['[]','"x"','{"version":2']){const {s}=await restoredWithProfile();s.setItem(B.RP_KEY,raw);await refusesEverything(s)}
+});
+test('P1-B 14: a damaged point never leads to a write, however often undo is tried',async()=>{
+ const {s,after}=await restoredWithProfile();await tamper(s,p=>{p.recordsRaw=null});
+ for(let i=0;i<3;i++)await refusesEverything(s);
+ assert.equal(s.getItem(R.KEY),after);assert.equal(s.getItem(PK),NEW);
+});
+
+test('P1-C 15–18: a new restore never replaces a point that may still be needed; allowed once settled',async()=>{
+ const tryRestore=async s=>{const rec=R.readRecords(s),snap=snapshot(s);
+  const c=await B.commit(s,{baseRaw:rec.raw,next:{...rec.data,lessons:[...rec.data.lessons,lesson('new')]},profileKey:PK});
+  if(!c.ok)assert.equal(snapshot(s),snap,'nothing written when refused');return c};
+ // applied
+ let {s}=await restoredWithProfile();assert.equal((await tryRestore(s)).state,'applied');
+ // retry_required
+ ({s}=await restoredWithProfile());s.fail(PK);await B.undo(s,PK);s.failing.delete(PK);let c=await tryRestore(s);assert.equal(c.reason,'point_pending');assert.equal(c.state,'retry_required');
+ // partial_conflict
+ ({s}=await restoredWithProfile());s.fail(PK);await B.undo(s,PK);s.failing.delete(PK);s.setItem(PK,OTHER);await B.undo(s,PK);c=await tryRestore(s);assert.equal(c.state,'partial_conflict');
+ // conflict
+ ({s}=await restoredWithProfile());const otherRaw=JSON.stringify({lessons:[lesson('a'),lesson('b'),lesson('o')],active:'a',rev:99});
+ s.onSet=k=>{if(k===B.RP_KEY){s.onSet=null;s.m.set(R.KEY,otherRaw)}};await B.undo(s,PK);c=await tryRestore(s);assert.equal(c.state,'conflict');
+ // changed (18): the point is the only copy of the pre-restore records → refused until kept and removed explicitly
+ let before;({s,before}=await restoredWithProfile());assert.ok(R.writeRecords(s,{lessons:[lesson('a'),lesson('b'),lesson('c')],active:'a'},s.getItem(R.KEY)).ok);
+ c=await tryRestore(s);assert.equal(c.state,'changed');
+ // settled states: completed (after a full undo) and not_applied are replaceable
+ ({s}=await restoredWithProfile());assert.equal((await B.undo(s,PK)).outcome,'completed');assert.equal((await tryRestore(s)).ok,true);
+ const t=seeded([lesson('a')]);const r0=R.readRecords(t);t.fail(R.KEY);await B.commit(t,{baseRaw:r0.raw,next:{...r0.data,lessons:[lesson('a'),lesson('b')]}});t.failing.delete(R.KEY);
+ assert.equal((await B.recoveryState(t)).state,'not_applied');const r1=R.readRecords(t);assert.equal((await B.commit(t,{baseRaw:r1.raw,next:{...r1.data,lessons:[lesson('a'),lesson('c')]}})).ok,true);
+});
+test('P1-C 19: downloading the recovery point keeps it unchanged',async()=>{
+ const {s}=await restoredWithProfile();const raw=s.getItem(B.RP_KEY);
+ const f=await B.pointBackup((await B.loadPoint(s)).point,1);assert.equal((await B.inspect(f.text)).status,'ok');assert.equal(s.getItem(B.RP_KEY),raw);
+});
+
+test('P1-D 20–22: records the page cannot show are refused before restore',async()=>{
+ const file=async (lessons,active=null)=>B.inspect((await B.buildBackup({data:{lessons,active},profile:null})).text);
+ const refused=async (l,why)=>{const c=await file([l]);assert.equal(c.status,'blocked',why);assert.equal(c.problems[0].code,'record_render',why)};
+ await refused(lesson('a',{stage:1,lesson:null}),'stage 1 without lesson');
+ await refused(lesson('a',{stage:5,lesson:null}),'stage 5 without lesson');
+ for(const st of [2,3,4,5])await refused(lesson('a',{stage:st,lesson:{...MATERIAL,scenarios:[]}}),`stage ${st}: no thought experiments`);
+ for(const k of ['title','story','prediction','explainPrompt'])await refused(lesson('a',{stage:1,lesson:{...MATERIAL,[k]:''}}),'missing '+k);
+ await refused(lesson('a',{stage:3,lesson:{...MATERIAL,technical:undefined}}),'missing technical');
+ await refused(lesson('a',{lesson:{...MATERIAL,concepts:[MATERIAL.concepts[0]]}}),'one concept');
+ await refused(lesson('a',{lesson:{...MATERIAL,scenarios:[{...MATERIAL.scenarios[0],answerIndex:5}]}}),'answer out of range');
+ await refused(lesson('a',{stage:7}),'unknown stage');await refused(lesson('a',{stage:undefined}),'no stage');await refused(lesson('a',{stage:'2'}),'stage as text');
+ await refused(lesson('a',{stage:4,drafts:undefined}),'stage 4 without drafts');await refused(lesson('a',{drafts:[{text:5}]}),'draft text not text');
+ {const c=await file([lesson('a',{stage:0,lesson:'x'})]);assert.equal(c.status,'blocked');assert.equal(c.problems[0].code,'record_type','lesson not an object')}
+ // 22: the open exploration must be one of the file's records
+ for(const active of ['missing','',5]){const c=await file([lesson('a')],active);assert.equal(c.status,'blocked');assert.equal(c.problems[0].code,'active',String(active))}
+ // storage untouched by inspection
+ const s=seeded([lesson('a')]),snap=snapshot(s);await file([lesson('b',{stage:1,lesson:null})]);assert.equal(snapshot(s),snap);
+});
+test('P1-D 23: valid records at every stage, and a stage-0 record without material, still restore',async()=>{
+ const ok=[0,1,2,3,4,5].map(st=>lesson('s'+st,{stage:st,maxStage:st})).concat([lesson('fresh',{stage:0,maxStage:0,lesson:null,drafts:[],scenarios:[]})]);
+ const s=new Mem(),r=await restore(s,(await B.buildBackup({data:{lessons:ok,active:'s3'},profile:null})).text);
+ assert.equal(r.check.status,'ok');assert.equal(r.result.ok,true);assert.equal(R.readRecords(s).data.lessons.length,7);assert.equal(R.readRecords(s).data.active,'s3');
+});
+
+test('guard: a tab that stopped being the writer writes nothing more (commit and undo)',async()=>{
+ // commit: guard false from the start → not even the recovery point is written
+ let s=seeded([lesson('a')]),snap=snapshot(s);const rec=R.readRecords(s);
+ let c=await B.commit(s,{baseRaw:rec.raw,next:{...rec.data,lessons:[lesson('a'),lesson('b')]},guard:()=>false});
+ assert.equal(c.reason,'lock_lost');assert.equal(snapshot(s),snap);
+ // commit: lock lost after the point, before the records write
+ let n=0;s=seeded([lesson('a')]);const before=s.getItem(R.KEY),rec2=R.readRecords(s);
+ c=await B.commit(s,{baseRaw:rec2.raw,next:{...rec2.data,lessons:[lesson('a'),lesson('b')]},guard:()=>n++<1});
+ assert.equal(c.reason,'lock_lost');assert.equal(s.getItem(R.KEY),before);assert.equal((await B.recoveryState(s)).state,'not_applied');
+ // undo: lock lost after the start note → records and profile untouched, retry later works
+ const t=await restoredWithProfile();n=0;
+ const u=await B.undo(t.s,PK,{guard:()=>n++<1});assert.equal(u.ok,false);assert.equal(u.reason,'lock_lost');
+ assert.equal(t.s.getItem(R.KEY),t.after);assert.equal(t.s.getItem(PK),NEW);assert.equal((await state(t.s)).state,'retry_required');
+ assert.equal((await B.undo(t.s,PK)).outcome,'completed');assert.equal(t.s.getItem(R.KEY),t.before);assert.equal(t.s.getItem(PK),OLD);
+});
+
+test('a restore that certainly did not apply never blocks later restores, even after more learning',async()=>{
+ const s=seeded([lesson('a')]),r0=R.readRecords(s);s.fail(R.KEY);
+ const c=await B.commit(s,{baseRaw:r0.raw,next:{...r0.data,lessons:[lesson('a'),lesson('b')]}});s.failing.delete(R.KEY);
+ assert.equal(c.reason,'write_failed');assert.equal((await B.loadPoint(s)).point.abandoned,true);
+ assert.ok(R.writeRecords(s,{lessons:[lesson('a'),lesson('later')],active:'a'},r0.raw).ok);
+ assert.equal((await B.recoveryState(s)).state,'not_applied');assert.equal((await B.undo(s,'p')).outcome,'unavailable');
+ const r1=R.readRecords(s);assert.equal((await B.commit(s,{baseRaw:r1.raw,next:{...r1.data,lessons:[...r1.data.lessons,lesson('c')]}})).ok,true);
+ // Not certain (no "abandoned" mark, e.g. closed mid-restore) → stays conservative.
+ const t2=seeded([lesson('a')]),q=R.readRecords(t2);t2.crash=true;
+ const real=t2.setItem.bind(t2);let n=0;t2.setItem=(k,v)=>{if(k===R.KEY&&n++===0)throw Error('closed');if(k===B.RP_KEY&&n>0)throw Error('closed');return real(k,v)};
+ await B.commit(t2,{baseRaw:q.raw,next:{...q.data,lessons:[lesson('a'),lesson('b')]}});t2.setItem=real;
+ assert.equal((await B.loadPoint(t2)).point.abandoned,undefined);
+ assert.ok(R.writeRecords(t2,{lessons:[lesson('a'),lesson('x')],active:'a'},q.raw).ok);assert.equal((await B.recoveryState(t2)).state,'changed');
+});
+
+test('P1-C: an applied or changed point may be replaced only when the current data still contains all of it',async()=>{
+ const restoreAdding=async (s,id)=>{const rec=R.readRecords(s);return B.commit(s,{baseRaw:rec.raw,next:{...rec.data,lessons:[...rec.data.lessons,lesson(id)]}})};
+ // Only added records, profile untouched → contained → a further restore is allowed.
+ let s=seeded([lesson('a')]);assert.ok((await restoreAdding(s,'b')).ok);assert.equal((await B.recoveryState(s)).state,'applied');
+ assert.deepEqual(await B.pointReplaceable(s),{ok:true,state:'applied',contained:true});assert.ok((await restoreAdding(s,'c')).ok);
+ // A pre-restore record edited afterwards → its old version only exists in the point → refused, nothing written.
+ s=seeded([lesson('a')]);assert.ok((await restoreAdding(s,'b')).ok);
+ const d=R.readRecords(s);assert.ok(R.writeRecords(s,{...d.data,lessons:[lesson('a',{topic:'고침'}),lesson('b')]},d.raw).ok);
+ const snap=snapshot(s);const c=await restoreAdding(s,'c');assert.equal(c.reason,'point_pending');assert.equal(c.state,'changed');assert.equal(snapshot(s),snap);
+ // Profile changed by the restore and still differs → refused.
+ const {s:t}=await restoredWithProfile();assert.equal((await B.pointReplaceable(t,PK)).ok,false);
 });

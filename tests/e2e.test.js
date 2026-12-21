@@ -175,15 +175,16 @@ test('8: restore profile from backup; conflicting profile requires explicit appr
  await importFile(t.page,f);r=await confirmRestore(t.page);
  assert.equal((await json(t.page,LESSONS_KEY)).lessons.length,4);
  assert.match(r.preview,/지금: 뜨개질/);assert.equal(await ls(t.page,PROFILE_KEY),mine,'not chosen → profile untouched');
- // c) Same import, profile replacement explicitly chosen.
- await importFile(t.page,await backupFile('new2.json',exported));await confirmRestore(t.page,{takeProfile:true});
- await t.page.waitForFunction(()=>JSON.parse(localStorage.getItem('curiven-profile-v1'))?.interests.includes('천체 관측'));
- // d) Cancelling the preview changes nothing.
+ // c) Cancelling the preview changes nothing.
  const snap=[await ls(t.page,PROFILE_KEY),await ls(t.page,LESSONS_KEY)];
  await importFile(t.page,await backupFile('new3.json',{...exported,lessons:[{...exported.lessons[0],id:'extra'}],backup:undefined}));
  await t.page.waitForSelector('#restoreCancel');await t.page.click('#restoreCancel');await t.page.waitForSelector('#dataStatus.saved');
  assert.match(await t.page.textContent('#dataStatus'),/지금 기록은 바뀌지 않았어요/);
  assert.deepEqual([await ls(t.page,PROFILE_KEY),await ls(t.page,LESSONS_KEY)],snap);
+ // d) Same import, profile replacement explicitly chosen. (The previous restore only added records, so its recovery
+ //    point holds nothing that is not still stored and may be replaced.)
+ await importFile(t.page,await backupFile('new2.json',exported));await confirmRestore(t.page,{takeProfile:true});
+ await t.page.waitForFunction(()=>JSON.parse(localStorage.getItem('curiven-profile-v1'))?.interests.includes('천체 관측'));
  assert.deepEqual(t.dialogs,[],'no native confirm dialogs');
  assert.deepEqual(t.errors,[]);await t.ctx.close();
 });
