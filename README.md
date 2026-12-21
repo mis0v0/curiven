@@ -2,6 +2,8 @@
 
 CURIVEN is a personal learning application with a Korean interface. It stores explanations and learning records in the browser. Backups, exported notes and published pages can contain the learner’s complete text.
 
+Settings → Data saves a JSON backup with a SHA-256 checksum, its creation time and its record count. The file is checked again before download. The checksum detects files changed or damaged after export. It does not prove who made a file or that its content is true. Restoring a backup merges records by exploration ID and never deletes current records. When a record differs, the current version is kept unless the learner chooses the file's version. A preview shows the result before anything is written. The previous stored records are kept as a recovery point in the same browser, and the restore can be undone while the records are unchanged. A recovery point uses additional browser storage until it is deleted. Backups contain the learner's records and profile, but not provider keys or tokens. Older backups without a checksum can still be restored after a warning.
+
 ## Run locally
 
 On macOS with a supported Python 3.12 patch release, run `python3 server.py` and open `http://127.0.0.1:8765`. The server uses the Python standard library. PDF extraction uses Swift and PDFKit. Use a current browser and a separate browser profile for test data. The application is designed for a single user on loopback.

@@ -29,11 +29,25 @@
   let cur;
   try{if(!storage)throw Error('no storage');cur=storage.getItem(KEY)}catch{return {ok:false,reason:'unavailable'}}
   if(cur!==baseRaw)return {ok:false,reason:'conflict'};
-  const prev=parse(cur),rev=(prev.status==='ok'?prev.rev:0)+1,raw=JSON.stringify({...data,rev});
+  const {raw,rev}=serialize(data,cur);
   try{storage.setItem(KEY,raw)}catch{return {ok:false,reason:'write-failed'}}
   return {ok:true,raw,rev};
  }
 
- const api={KEY,readRecords,writeRecords};
+ /** The exact string writeRecords would store for `data` on top of `baseRaw` (rev = stored rev + 1). Lets a caller
+     know the value before writing it, e.g. to record what a restore is about to produce. */
+ function serialize(data,baseRaw){const prev=parse(baseRaw),rev=(prev.status==='ok'?prev.rev:0)+1;return {raw:JSON.stringify({...data,rev}),rev}}
+
+ /** Compare-and-swap of an exact stored string (null removes the value). Used only to put a recovery point's
+     original bytes back unchanged. Same results as writeRecords. */
+ function writeRaw(storage,raw,baseRaw){
+  let cur;
+  try{if(!storage)throw Error('no storage');cur=storage.getItem(KEY)}catch{return {ok:false,reason:'unavailable'}}
+  if(cur!==baseRaw)return {ok:false,reason:'conflict'};
+  try{if(raw==null)storage.removeItem(KEY);else storage.setItem(KEY,raw)}catch{return {ok:false,reason:'write-failed'}}
+  return {ok:true,raw:raw??null};
+ }
+
+ const api={KEY,readRecords,writeRecords,serialize,writeRaw};
  if(typeof module==='object'&&module.exports)module.exports=api;else root.CuriRecords=api;
 })(typeof window!=='undefined'?window:globalThis);

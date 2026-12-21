@@ -4,7 +4,7 @@
 //   Optional: SCREEN_DIR=<dir> saves desktop/mobile screenshots; TIMING_OUT=<file> saves step timings.
 'use strict';
 const {isolatedEnv}=require('./isolation.js');
-const {openSettings,closeSettings,importFile,clickExport}=require('./ui_helpers.js');
+const {openSettings,closeSettings,importFile,clickExport,confirmRestore}=require('./ui_helpers.js');
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const {spawn}=require('node:child_process');
@@ -193,7 +193,7 @@ test('export/import keeps boundary evidence; historical and normal-route records
  const exported=JSON.parse(fs.readFileSync(file,'utf8'));
  assert.equal(exported.format,'curiven-v01');assert.deepEqual(exported.lessons[0].boundary,before);
  // Import into a fresh browser profile on the dev page.
- const u=await open(),q=await u.page();q.on('dialog',d=>d.accept());await importFile(q,file);
+ const u=await open(),q=await u.page();q.on('dialog',d=>d.accept());await importFile(q,file);await confirmRestore(q);
  await q.waitForFunction(()=>JSON.parse(localStorage.getItem('curiven-v01-personal'))?.lessons?.length===1);
  assert.deepEqual((await stored(q)).lessons[0].boundary,before);
  await q.goto(DEV);await q.waitForSelector('#bSit-S2 .boundary-compare');

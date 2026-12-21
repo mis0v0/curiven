@@ -91,3 +91,10 @@ button.status:hover{border-color:var(--line-field)}
 .note-dialog .settings-foot{gap:10px}
 /* Completion screen: navigation ("다음 탐험 시작하기", "내 설명 다시 보기") set apart from the note's save actions */
 .note-actions+.actions{margin-top:26px;padding-top:22px;border-top:1px solid var(--line)}
+/* M2 data tab: backup, restore preview, recovery point */
+.data-head{margin:20px 0 4px;font-size:15px}
+.restore-preview{margin-top:12px;display:flex;flex-direction:column;gap:8px}.restore-preview:empty{display:none}
+.restore-file{font-size:14px;overflow-wrap:anywhere}.restore-counts{margin:0;padding-left:20px;font-size:14px}.restore-counts li{margin:4px 0}
+.restore-conflict{border:1px solid var(--line);border-radius:12px;padding:10px 14px;margin:0}.restore-conflict legend{font-weight:700;padding:0 4px;overflow-wrap:anywhere}
+.restore-choice{display:flex;align-items:flex-start;gap:6px;font-size:14px;margin:6px 0}.restore-choice input{margin-top:3px}
+.restore-result{font-weight:700;font-size:14px}

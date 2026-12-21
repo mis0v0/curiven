@@ -4,7 +4,7 @@
 //   NODE_PATH=/some/dir/node_modules CHROME_PATH="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" node --test tests/e2e.test.js
 'use strict';
 const {isolatedEnv}=require('./isolation.js');
-const {openSettings,closeSettings,importFile,clickExport}=require('./ui_helpers.js');
+const {openSettings,closeSettings,importFile,clickExport,confirmRestore}=require('./ui_helpers.js');
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const {spawn}=require('node:child_process');
@@ -124,7 +124,7 @@ test('1–6,10: onboarding once, persistence across reloads, multiple topics, ed
  assert.deepEqual(t.errors,[]);await t.ctx.close();
 });
 
-test('7: legacy v0.1/v0.2 data — records kept, interests suggested, old backup import keeps profile',async()=>{
+test('7: legacy v0.1/v0.2 data — records kept, interests suggested, old backup import merges and keeps profile',async()=>{
  const legacy={lessons:[{id:'old-1',topic:'HTTP 쿠키와 세션',interest:'범죄 수사, 추리 소설',level:'some',stage:5,maxStage:5,lesson:SAMPLE,prediction:'x',scenarios:[],drafts:[{text:'예전 설명',at:1,feedback:null}],feedback:null,events:[{at:'2026-01-01T00:00:00Z',what:'탐험 완료'}],createdAt:1,updatedAt:1,complete:true}],active:'old-1'};
  const t=await open({init:`if(!sessionStorage.seeded){localStorage.setItem('${LESSONS_KEY}',${JSON.stringify(JSON.stringify(legacy))});sessionStorage.seeded=1}`}),{page}=t;
  await goto(t);
@@ -136,12 +136,15 @@ test('7: legacy v0.1/v0.2 data — records kept, interests suggested, old backup
  assert.deepEqual(stored,legacy,'legacy records byte-for-byte unchanged');
  assert.match(await page.textContent('#map-caption'),/개념 4/);
  assert.match(await page.textContent('#journal'),/탐험 완료/);
- // Import an old-format backup (no profile): lessons replaced only after confirm, profile untouched.
+ // Import an old-format backup (no profile, no checksum): previewed, merged only after confirm, profile untouched.
  const prof=await ls(page,PROFILE_KEY);
  const f=await backupFile('old.json',{format:'curiven-v01',...legacy,lessons:[...legacy.lessons,{...legacy.lessons[0],id:'old-2'}]});
- await importFile(page,f);await page.waitForFunction(()=>JSON.parse(localStorage.getItem('curiven-v01-personal'))?.lessons.length===2);
- assert.match(t.dialogs.at(-1),/현재 개인 프로필은 그대로 유지돼요/);
- assert.equal(await ls(page,PROFILE_KEY),prof);
+ await importFile(page,f);
+ const {preview}=await confirmRestore(page);
+ assert.match(preview,/무결성 정보\(SHA-256\)가 없는 이전 형식/);assert.match(preview,/파일에만 있는 탐험 1개/);assert.match(preview,/이미 같은 탐험 1개/);
+ assert.match(preview,/지금 개인 프로필은 그대로 유지돼요/);
+ const merged=await json(page,LESSONS_KEY);assert.deepEqual(merged.lessons.map(l=>l.id),['old-1','old-2']);assert.deepEqual(merged.lessons[0],legacy.lessons[0]);
+ assert.equal(await ls(page,PROFILE_KEY),prof);assert.deepEqual(t.dialogs,[],'no native confirm dialogs');
  assert.deepEqual(t.errors,[]);await t.ctx.close();
 });
 
@@ -159,26 +162,29 @@ test('8: restore profile from backup; conflicting profile requires explicit appr
  assert.deepEqual(exported.lessons.map(l=>l.id),lessons.map(l=>l.id));
  await source.ctx.close();
  const f=await backupFile('new.json',exported);
- // a) Fresh browser, no profile → restore (with one confirm) skips onboarding.
+ // a) Fresh browser, no profile → restore (after the preview) skips onboarding.
  let t=await open();await goto(t);
- await importFile(t.page,f);await t.page.waitForSelector('#topic');
- assert.match(t.dialogs[0],/개인 프로필도 함께 복원/);
+ await importFile(t.page,f);let r=await confirmRestore(t.page);await closeSettings(t.page);await t.page.waitForSelector('#topic');
+ assert.match(r.preview,/파일 형식과 무결성\(SHA-256\)을 확인했어요/);assert.match(r.preview,/개인 프로필도 함께 복원/);
  assert.deepEqual((await json(t.page,PROFILE_KEY)).interests,['추리 소설','홈베이킹','천체 관측']);
  assert.equal((await json(t.page,LESSONS_KEY)).lessons.length,4);
  await t.page.reload();await goto(t);assert.equal(await t.page.$('#onboarding'),null);await t.ctx.close();
- // b) Existing different profile; decline overwrite → lessons imported, profile kept.
+ // b) Existing different profile; profile option left off (the default) → lessons imported, profile kept.
  t=await open();await goto(t);await addInterest(t.page,'뜨개질');await t.page.click('text=저장하고 시작하기 →');await t.page.waitForSelector('#topic');
  const mine=await ls(t.page,PROFILE_KEY);
- t.answers.push(true,false);
- await importFile(t.page,f);await t.page.waitForFunction(()=>JSON.parse(localStorage.getItem('curiven-v01-personal'))?.lessons.length===4);
- assert.match(t.dialogs.at(-1),/현재: 뜨개질/);assert.equal(await ls(t.page,PROFILE_KEY),mine,'declined → profile untouched');
- // c) Same import, approve overwrite.
- t.answers.push(true,true);await importFile(t.page,await backupFile('new2.json',exported));
+ await importFile(t.page,f);r=await confirmRestore(t.page);
+ assert.equal((await json(t.page,LESSONS_KEY)).lessons.length,4);
+ assert.match(r.preview,/지금: 뜨개질/);assert.equal(await ls(t.page,PROFILE_KEY),mine,'not chosen → profile untouched');
+ // c) Same import, profile replacement explicitly chosen.
+ await importFile(t.page,await backupFile('new2.json',exported));await confirmRestore(t.page,{takeProfile:true});
  await t.page.waitForFunction(()=>JSON.parse(localStorage.getItem('curiven-profile-v1'))?.interests.includes('천체 관측'));
- // d) Cancelling the first confirm changes nothing.
- const snap=[await ls(t.page,PROFILE_KEY),await ls(t.page,LESSONS_KEY)];t.answers.push(false);
- await importFile(t.page,await backupFile('new3.json',{...exported,lessons:[]}));await t.page.waitForTimeout(300);
+ // d) Cancelling the preview changes nothing.
+ const snap=[await ls(t.page,PROFILE_KEY),await ls(t.page,LESSONS_KEY)];
+ await importFile(t.page,await backupFile('new3.json',{...exported,lessons:[{...exported.lessons[0],id:'extra'}],backup:undefined}));
+ await t.page.waitForSelector('#restoreCancel');await t.page.click('#restoreCancel');await t.page.waitForSelector('#dataStatus.saved');
+ assert.match(await t.page.textContent('#dataStatus'),/지금 기록은 바뀌지 않았어요/);
  assert.deepEqual([await ls(t.page,PROFILE_KEY),await ls(t.page,LESSONS_KEY)],snap);
+ assert.deepEqual(t.dialogs,[],'no native confirm dialogs');
  assert.deepEqual(t.errors,[]);await t.ctx.close();
 });
 

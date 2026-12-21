@@ -62,12 +62,73 @@ function aiTab(c){const p=provider;c.id='aiSettings';c.append(E('h3','','AI 연�
  const a=E('a','','ChatGPT 사용량 보기 ↗');a.href='https://chatgpt.com/settings/usage';a.target='_blank';a.rel='noopener noreferrer';const pa=E('p','hint');pa.append(a);note.append(pa);c.append(note)}
 
 /* ---------- data ---------- */
-function dataTab(c){c.id='dataSettings';c.append(E('h3','','데이터'),E('p','hint',`이 브라우저에 저장된 탐험 ${data.lessons.length}개와 프로필을 파일 하나로 백업하거나, 백업 파일에서 되살릴 수 있어요.`));
- const row=E('div','actions');const ex=button('백업 저장 (.json)',()=>{flushDraft();exportData()},'btn secondary');ex.id='exportData';row.append(ex);
- const lab=E('label','btn secondary settings-file','백업 불러오기');const inp=E('input');inp.type='file';inp.id='importData';inp.accept='application/json';inp.hidden=true;lab.append(inp);row.append(lab);c.append(row);
- const st=E('div','');st.id='dataStatus';st.setAttribute('aria-live','polite');c.append(st);
- inp.onchange=async e=>{const file=e.target.files[0];if(!file)return;try{if(!await importBackup(file)){st.className='';st.textContent=''}}catch(err){st.className='msg';st.textContent='복원 실패: '+err.message}e.target.value=''};
- c.append(E('p','hint','불러오면 지금 기록이 파일의 기록으로 바뀌어요.'))}
+/* M2: backup (verified file), restore (preview → explicit confirmation → recovery point → merge) and recovery. File content
+   is untrusted: it is only ever shown with textContent, and nothing in it decides what is written without the learner. */
+const fmtBytes=n=>n<1024?`${n}B`:n<1048576?`${(n/1024).toFixed(1)}KB`:`${(n/1048576).toFixed(1)}MB`;
+const fmtWhen=v=>{const d=new Date(v);return Number.isNaN(d.getTime())?'알 수 없음':d.toLocaleString('ko-KR',{dateStyle:'medium',timeStyle:'short'})};
+function lessonName(l){try{return C.identity(l).title.slice(0,80)}catch{return String(l?.topic||l?.id||'이름 없는 탐험').slice(0,80)}}
+function lessonFacts(l){const n=Array.isArray(l?.drafts)?l.drafts.length:0;return `설명 ${n}개 · 마지막 수정 ${Number.isFinite(l?.updatedAt)?fmtWhen(l.updatedAt):'기록 없음'}${l?.complete===true?' · 마무리함':''}`}
+function dataStatus(text,ok){const st=document.getElementById('dataStatus');if(!st)return;st.className=ok?'saved':'msg';st.textContent=text}
+function dataTab(c){c.id='dataSettings';c.append(E('h3','','데이터'));
+ // Backup
+ let raw=null;try{raw=store()?.getItem(KEY)??null}catch{}
+ const last=BK.lastBackup(store());
+ c.append(E('h4','data-head','백업'));
+ const info=E('p','hint',`이 브라우저의 탐험 ${data.lessons.length}개 · 저장된 크기 ${fmtBytes(raw?BK.byteLength(raw):0)} · 마지막 백업 ${last?fmtWhen(last.at):'아직 없어요'}`);info.id='backupInfo';c.append(info);
+ const row=E('div','actions');const ex=button('백업 저장 (.json)',async()=>{ex.disabled=true;const r=await exportData();ex.disabled=false;
+  if(r.ok){dataStatus(`백업 파일을 만들었어요. 탐험 ${r.meta.lessonCount}개, ${fmtBytes(r.bytes)}. 파일 내용을 다시 확인했어요. 다운로드한 파일을 안전한 곳에 보관해 주세요.`,true);const i=document.getElementById('backupInfo');if(i)i.textContent=`이 브라우저의 탐험 ${data.lessons.length}개 · 마지막 백업 ${fmtWhen(r.meta.createdAt)}`}
+  else dataStatus('백업하지 못했어요: '+r.error,false)},'btn secondary');ex.id='exportData';row.append(ex);c.append(row);
+ // Restore
+ c.append(E('h4','data-head','복원'),E('p','hint','백업 파일을 불러와도 지금 기록은 지워지지 않아요. 파일에만 있는 탐험을 더하고, 같은 탐험인데 내용이 다르면 어느 쪽을 쓸지 직접 골라요. 복원하기 전에 지금 상태를 복구 지점으로 남겨요.'));
+ const lab=E('label','btn secondary settings-file','백업 파일 선택');const inp=E('input');inp.type='file';inp.id='importData';inp.accept='application/json,.json';inp.hidden=true;lab.append(inp);
+ const r2=E('div','actions');r2.append(lab);c.append(r2);
+ const box=E('div','restore-preview');box.id='restorePreview';box.setAttribute('aria-live','polite');c.append(box);
+ const st=E('div','');st.id='dataStatus';st.setAttribute('role','status');c.append(st);
+ inp.onchange=async e=>{const file=e.target.files[0];e.target.value='';if(!file)return;box.replaceChildren();st.className='';st.textContent='';
+  try{renderRestorePreview(box,await previewRestore(file))}catch(err){dataStatus('복원하지 않았어요: '+err.message,false)}};
+ // Recovery
+ const rec=E('div','');rec.id='recoverySection';c.append(rec);renderRecovery(rec)}
+function renderRestorePreview(box,s){box.replaceChildren();
+ box.append(E('p','restore-file','선택한 파일: '+(s.name||'(이름 없음)')));
+ if(s.check.status==='blocked'){const m=E('div','msg');m.id='restoreBlocked';m.append(E('strong','','이 파일로는 복원할 수 없어요. '),document.createTextNode(s.check.problems.map(p=>p.message).join(' ')+' 지금 기록은 바뀌지 않았어요.'));box.append(m);return}
+ const chk=E('p',s.check.status==='ok'?'saved':'msg',s.check.status==='ok'?`✓ 파일 형식과 무결성(SHA-256)을 확인했어요${s.check.meta?.createdAt?` · ${fmtWhen(s.check.meta.createdAt)}에 만든 백업`:''}.`:'⚠ '+s.check.warnings[0]);chk.id='restoreCheck';box.append(chk);
+ for(const w of s.check.warnings.slice(s.check.status==='ok'?0:1))box.append(E('p','hint',w));
+ const d=s.diff;if(d.blocked){const m=E('div','msg',d.blocked+' 지금 기록은 바뀌지 않았어요.');m.id='restoreBlocked';box.append(m);return}
+ const ul=E('ul','restore-counts');ul.id='restoreCounts';
+ for(const [t,id] of [[`파일에만 있는 탐험 ${d.added.length}개 → 추가해요`,'rcAdded'],[`지금 기록에만 있는 탐험 ${d.kept.length}개 → 그대로 둬요`,'rcKept'],[`이미 같은 탐험 ${d.same.length}개 → 바뀌지 않아요`,'rcSame'],[`같은 탐험이지만 내용이 다른 것 ${d.conflicts.length}개 → 하나씩 직접 골라요`,'rcConflicts']]){const li=E('li','',t);li.id=id;ul.append(li)}
+ box.append(ul);
+ if(d.added.length){const a=E('p','hint','추가될 탐험: '+d.added.slice(0,8).map(lessonName).join(', ')+(d.added.length>8?` 외 ${d.added.length-8}개`:''));box.append(a)}
+ const choices={};
+ d.conflicts.forEach((x,i)=>{const f=E('fieldset','restore-conflict');f.id='conflict-'+i;f.append(E('legend','',lessonName(x.current)));
+  f.append(E('p','hint','지금: '+lessonFacts(x.current)),E('p','hint','파일: '+lessonFacts(x.incoming)));
+  for(const [v,t] of [['current','지금 기록 유지'],['backup','파일의 기록으로 바꾸기 (지금 기록은 복구 지점에 남아요)']]){const l=E('label','restore-choice'),r=E('input');r.type='radio';r.name='rc-'+i;r.value=v;r.checked=v==='current';r.onchange=()=>{if(r.checked){if(v==='backup')choices[x.id]='backup';else delete choices[x.id];sum()}};l.append(r,document.createTextNode(' '+t));f.append(l)}
+  box.append(f)});
+ let take=false;const plan=s.profilePlan;
+ if(plan.action==='restore')box.append(E('p','hint','파일에 저장된 개인 프로필도 함께 복원돼요.'));
+ else if(plan.action==='overwrite'){const l=E('label','restore-choice'),cb=E('input');cb.type='checkbox';cb.id='restoreProfile';cb.onchange=()=>{take=cb.checked;sum()};l.append(cb,document.createTextNode(` 개인 프로필도 파일의 것으로 바꾸기 (지금: ${P.summary(profile)} · 파일: ${P.summary(plan.incoming)})`));box.append(l)}
+ else box.append(E('p','hint','지금 개인 프로필은 그대로 유지돼요.'));
+ const out=E('p','restore-result');out.id='restoreResult';box.append(out);
+ const act=E('div','actions'),ok=button('복원하기',async()=>{ok.disabled=true;no.disabled=true;const r=await commitRestore({...choices},{takeProfile:take});box.replaceChildren();
+  if(r.ok)dataStatus(`복원했어요. 탐험 ${r.added}개를 더했고 ${r.replaced}개를 파일의 기록으로 바꿨어요. 지워진 탐험은 없어요. 지금 탐험은 모두 ${r.total}개예요.${r.profileResult&&r.profileResult!=='ok'?' 프로필은 바꾸지 못했어요.':''}`,true);
+  else dataStatus('복원하지 않았어요: '+r.error,false);
+  const rec=document.getElementById('recoverySection');if(rec)renderRecovery(rec);const i=document.getElementById('backupInfo');if(i)i.textContent=`이 브라우저의 탐험 ${data.lessons.length}개`});ok.id='restoreConfirm';
+ const no=button('취소',()=>{restoreSession=null;box.replaceChildren();dataStatus('복원을 취소했어요. 지금 기록은 바뀌지 않았어요.',true)},'btn secondary');no.id='restoreCancel';
+ act.append(ok,no);box.append(act);
+ function sum(){const r=Object.keys(choices).length,change=d.added.length+r+(plan.action==='restore'||take?1:0);
+  out.textContent=change?`복원하면: 탐험 ${data.lessons.length+d.added.length}개 (추가 ${d.added.length} · 파일의 기록으로 바뀜 ${r} · 지워짐 0)${plan.action==='restore'||take?' · 프로필 복원':''}`:'이 파일에는 지금 기록에 더할 내용이 없어요.';
+  ok.disabled=!change}
+ sum()}
+async function renderRecovery(c){const s=await BK.recoveryState(store());c.replaceChildren();if(s.state==='none'||s.state==='unavailable')return;
+ c.append(E('h4','data-head','복구 지점'));
+ if(s.state==='corrupt'){c.append(E('p','msg','복구 지점을 읽을 수 없어요. 학습 기록에는 영향이 없어요.'));}
+ else{const p=s.point;c.append(E('p','hint',`${fmtWhen(p.createdAt)} 복원 직전의 상태예요: 탐험 ${p.lessonsBefore}개.`));
+  const why={applied:'복원한 뒤로 기록이 바뀌지 않았어요. 복원 전 상태로 정확히 되돌릴 수 있어요.',changed:'복원한 뒤 기록이 바뀌어서 자동으로 되돌리지는 않아요. 필요하면 복구 지점을 파일로 받아 ‘백업 파일 선택’으로 다시 불러오세요. 지금 기록은 지워지지 않아요.',not_applied:'지금 기록은 복원 전 상태와 같아요(복원이 적용되지 않았거나 이미 되돌렸어요).'}[s.state];
+  const m=E('p','hint',why);m.id='recoveryState';m.dataset.state=s.state;c.append(m)}
+ const act=E('div','actions');
+ if(s.state==='applied'){const u=button('복원 전으로 되돌리기',async()=>{u.disabled=true;const r=await undoRestore();dataStatus(r.ok?'복원 전 상태로 되돌렸어요.'+(r.profileRestored===false?' 프로필은 복원 뒤 바뀌었거나 되돌릴 수 없어서 지금 그대로 두었어요.':''):r.error,r.ok);renderRecovery(c)},'btn secondary');u.id='undoRestore';act.append(u)}
+ if(s.state!=='corrupt'){const dl=button('복구 지점 파일로 받기',async()=>{if(!await downloadRecoveryPoint())dataStatus('복구 지점을 읽지 못했어요.',false)},'btn secondary');dl.id='downloadRecovery';act.append(dl)}
+ const rm=button('복구 지점 지우기',()=>{if(!confirm('복구 지점을 지울까요? 학습 기록은 바뀌지 않지만, 마지막 복원을 되돌릴 수 없게 돼요.'))return;BK.clearPoint(store());renderRecovery(c);dataStatus('복구 지점을 지웠어요.',true)},'btn secondary');rm.id='clearRecovery';act.append(rm);
+ c.append(act)}
 
 (function wire(){const d=settingsDlg();if(!d)return;
  document.getElementById('settingsBtn')?.addEventListener('click',()=>openSettings(settingsTab));

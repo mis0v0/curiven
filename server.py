@@ -899,7 +899,7 @@ def check_isolation():
         print('CURIVEN test mode: refusing to start — ' + '; '.join(problems), file=sys.stderr, flush=True); sys.exit(78)
 if __name__ == '__main__': check_isolation()
 NOTION = notion_link.NotionLink()
-STATIC = ('/', '/index.html', '/constellation.css', '/constellation.js', '/profile.js', '/records.js', '/learning.js', '/boundary.js', '/boundary-ui.js', '/boundary.css', '/tutor.js', '/tutor-ui.js', '/notes.js', '/concept-note.js', '/journey.js', '/tutor.css', '/settings-ui.js', '/settings.css', '/notion-ui.js', '/concept-ui.js', '/material.js', '/material-ui.js', '/home-ui.js', '/tokens.css', '/copy.js', '/atlas-layout.js')
+STATIC = ('/', '/index.html', '/constellation.css', '/constellation.js', '/profile.js', '/records.js', '/backup.js', '/learning.js', '/boundary.js', '/boundary-ui.js', '/boundary.css', '/tutor.js', '/tutor-ui.js', '/notes.js', '/concept-note.js', '/journey.js', '/tutor.css', '/settings-ui.js', '/settings.css', '/notion-ui.js', '/concept-ui.js', '/material.js', '/material-ui.js', '/home-ui.js', '/tokens.css', '/copy.js', '/atlas-layout.js')
 
 
 class LoopbackHTTPServer(ThreadingHTTPServer):

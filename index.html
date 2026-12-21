@@ -27,6 +27,7 @@
 <script src="/profile.js"></script>
 <script src="/copy.js"></script>
 <script src="/records.js"></script>
+<script src="/backup.js"></script>
 <script src="/learning.js"></script>
 <script src="/boundary.js"></script>
 <script src="/material.js"></script>
@@ -64,7 +65,7 @@ function canWrite(){return access==='writer'||access==='solo'}
 function persist(){if(!canWrite())return false;const r=R.writeRecords(store(),data,baseRaw);
  if(r.ok){baseRaw=r.raw;data.rev=r.rev;storageOk=true;return true}
  if(r.reason==='conflict'){enterConflict();return false}
- if(storageOk&&store())toast('브라우저 저장에 실패했어요. 설정 → 데이터에서 백업을 저장해 주세요.');storageOk=false;return false}
+ if(storageOk&&store())toast('브라우저 저장에 실패했어요. 설정 → 데이터에서 백업을 저장해 주세요.'+(window.CuriBackup?.readPoint(store()).status==='ok'?' 복구 지점이 공간을 차지하고 있다면, 백업을 저장한 뒤 복구 지점을 지우면 공간이 생길 수 있어요.':''));storageOk=false;return false}
 function abortAll(){for(const c of inflight.values())c.abort();inflight.clear();busy=false}
 function enterConflict(){if(access==='conflict')return;abortAll();access='conflict';closeSettings(true);render()}
 function reloadFromStorage(){const s=store(),r=R.readRecords(s);if(r.status==='ok'){data=r.data;baseRaw=r.raw}else if(r.status==='empty'){data={lessons:[],active:null};baseRaw=null}const p=P.readProfile(s);if(p.status==='ok')profile=p.profile}
@@ -386,16 +387,55 @@ async function status(rerender=true){try{const r=await fetch('/api/status');cons
  if(settingsIsOpen()&&settingsTab==='ai')renderSettings();if(rerender)render()}
 async function aiAction(path,body,done){try{const j=await post('/api/chatgpt/'+path,body);if(j.warning)toast(j.warning);if(done)done(j)}catch(e){toast(e.message)}await status(true)}
 // Same 'curiven-v01' format older versions accept; the extra `profile` field is ignored by them.
-function exportData(){const b=new Blob([JSON.stringify({format:'curiven-v01',profileVersion:P.VERSION,profile,...data},null,2)],{type:'application/json'}),a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='curiven-learning-backup.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),800)}
+/* M2 backup, restore and recovery (backup.js). A backup file is checked again (checksum and content) before it is offered
+   for download. A restore only merges: it never removes a record, keeps this browser's version of a conflicting record
+   unless the learner picks the file's, and never runs without a recovery point. Nothing here sends data anywhere. */
+const BK=window.CuriBackup;let restoreSession=null;
+function downloadText(text,name){const b=new Blob([text],{type:'application/json'}),a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),800)}
+async function exportData(){flushDraft();let b;
+ try{b=await BK.buildBackup({data,profile,profileVersion:P.VERSION});const c=await BK.inspect(b.text);
+  if(c.status!=='ok'||BK.canonical(c.incoming.lessons)!==BK.canonical(data.lessons))throw Error('만든 백업 파일을 다시 확인하지 못했어요.')}
+ catch(e){return {ok:false,error:(e&&e.message)||'백업 파일을 만들지 못했어요.'}}
+ downloadText(b.text,'curiven-learning-backup.json');BK.noteBackup(store(),b.meta,b.bytes);return {ok:true,meta:b.meta,bytes:b.bytes}}
 $('#exportJourney').onclick=()=>{const l=current();if(l)openJourney(l)}; // read-only: no draft flush, nothing saved
 $('#atlasMiniBtn').onclick=()=>{const l=current()?.lesson?current():data.lessons.filter(x=>x.complete&&x.lesson).at(-1);if(l)openAtlas(l)};$('#homeLogo').onclick=()=>{data.active=null;persist();render()};$('#newLesson').onclick=()=>{data.active=null;persist();render()};$('#status').onclick=()=>openSettings('ai');$('#universeBtn').onclick=()=>{const l=data.lessons.filter(x=>x.complete&&x.lesson).at(-1);if(l)openAtlas(l)};
-async function importBackup(file){if(!canWrite())throw Error('이 탭은 읽기 전용이에요. 학습 중인 탭에서 가져오거나 ‘이 탭에서 계속하기’를 눌러 주세요.');const v=JSON.parse(await file.text());if(v.format!=='curiven-v01'||!Array.isArray(v.lessons))throw Error('CURIVEN 백업 파일이 아닙니다');
- const plan=P.planImport(profile,v.profile);
- const note=plan.action==='restore'?'\n\n파일에 저장된 개인 프로필도 함께 복원돼요.':plan.action==='overwrite'?'\n\n파일에 다른 개인 프로필이 있어요. 다음 단계에서 교체 여부를 따로 물어볼게요.':'\n\n현재 개인 프로필은 그대로 유지돼요.';
- if(!confirm('현재 학습 기록을 가져온 파일로 교체할까요?'+note))return;
- let nextProfile=plan.action==='restore'?plan.incoming:null;
- if(plan.action==='overwrite'&&confirm(`현재 프로필을 파일의 프로필로 바꿀까요?\n\n현재: ${P.summary(profile)}\n파일: ${P.summary(plan.incoming)}\n\n[취소]를 누르면 현재 프로필을 유지하고 학습 기록만 가져와요.`))nextProfile=plan.incoming;
- abortAll();data={lessons:v.lessons,active:v.active??null};persist();if(nextProfile)saveProfile(nextProfile,{keepTime:true});closeSettings(true);render();return true}
+/** Step 1 of a restore: read and check the file, compare it with the stored records. Changes nothing. */
+async function previewRestore(file){restoreSession=null;
+ if(!canWrite())throw Error('이 탭은 읽기 전용이에요. 학습 중인 탭에서 가져오거나 ‘이 탭에서 계속하기’를 눌러 주세요.');
+ if(!storageOk||!store())throw Error('브라우저 저장소를 쓸 수 없어 복원 지점을 만들 수 없어요. 지금 기록은 바뀌지 않았어요.');
+ const name=String(file?.name||'').slice(0,120);
+ if(!(file?.size>=0)||file.size>BK.LIMITS.fileBytes)return restoreSession={name,check:{status:'blocked',problems:[{message:'파일이 너무 커요. CURIVEN 백업은 25MB 이하예요.'}],warnings:[]}};
+ flushDraft();const check=await BK.inspect(await file.text());
+ const rec=R.readRecords(store());
+ if(rec.status==='unavailable'||rec.status==='corrupt')throw Error('지금 저장된 기록을 읽을 수 없어 비교할 수 없어요. 지금 기록은 바뀌지 않았어요.');
+ if((rec.raw??null)!==baseRaw){enterConflict();throw Error('다른 탭이나 창에서 기록이 바뀌었어요. 지금 기록은 바뀌지 않았어요.')}
+ if(check.status==='blocked')return restoreSession={name,check};
+ const d=BK.diff(rec.data.lessons,check.incoming.lessons);
+ return restoreSession={name,check,diff:d,baseRaw:rec.raw??null,base:rec.data,profilePlan:P.planImport(profile,check.incoming.profile)}}
+/** Step 2: after the learner's confirmation. choices: {id:'backup'} per conflict; takeProfile for a differing profile. */
+async function commitRestore(choices={},{takeProfile=false}={}){const s=restoreSession;restoreSession=null;
+ if(!s||!s.diff||s.diff.blocked)return {ok:false,error:'복원할 내용이 없어요. 파일을 다시 선택해 주세요.'};
+ if(!canWrite())return {ok:false,error:'이 탭은 읽기 전용이라 복원하지 않았어요. 지금 기록은 바뀌지 않았어요.'};
+ abortAll();flushDraft();
+ const m=BK.merge(s.base,s.diff,choices,s.check.incoming.active),plan=s.profilePlan;
+ const nextProfile=plan.action==='restore'||(plan.action==='overwrite'&&takeProfile)?plan.incoming:null;
+ let profileRaw=null;try{profileRaw=store().getItem(P.PROFILE_KEY)}catch{}
+ const r=await BK.commit(store(),{baseRaw:s.baseRaw,next:m.next,profileRaw,profileChanges:!!nextProfile});
+ if(!r.ok){const why={changed:'준비하는 동안 기록이 바뀌었어요.',no_space:'브라우저 저장 공간이 부족해 복구 지점을 만들 수 없었어요. ‘백업 저장’으로 지금 기록을 파일로 받아 두세요.',
+   write_failed:'브라우저가 저장을 거부했어요(저장 공간 부족일 수 있어요).',unavailable:'브라우저 저장소를 쓸 수 없어요.',
+   verify_failed:r.rolledBack?'저장한 내용을 확인하지 못해 원래 기록으로 되돌렸어요.':'저장한 내용을 확인하지 못했어요. 아래 복구 지점에서 이전 기록을 받을 수 있어요.'}[r.reason]||'복원하지 못했어요.';
+  if(r.reason==='changed')reloadFromStorage();
+  return {ok:false,error:why+(r.reason==='verify_failed'&&!r.rolledBack?'':' 지금 기록은 바뀌지 않았어요.'),reason:r.reason}}
+ data=r.data;baseRaw=r.raw;storageOk=true;
+ const profileResult=nextProfile?saveProfile(nextProfile,{keepTime:true}):null;
+ if(nextProfile){let after=null;if(profileResult==='ok')try{after=store().getItem(P.PROFILE_KEY)}catch{}BK.notePointProfile(store(),after)}
+ render();return {ok:true,added:m.added,replaced:m.replaced.length,total:m.next.lessons.length,profileResult}}
+/** Puts back exactly the records (and profile) from before the last restore, if nothing changed since. */
+async function undoRestore(){if(!canWrite())return {ok:false,error:'이 탭은 읽기 전용이에요.'};abortAll();flushDraft();
+ if((()=>{try{return store().getItem(KEY)}catch{return undefined}})()!==baseRaw)return {ok:false,error:'기록이 바뀌어 되돌리지 않았어요.'};
+ const r=await BK.undo(store(),P.PROFILE_KEY);if(!r.ok)return {ok:false,error:r.state==='changed'?'복원 뒤 기록이 바뀌어 자동으로 되돌릴 수 없어요. 복구 지점을 파일로 받아 다시 불러오세요.':'되돌리지 못했어요. 지금 기록은 바뀌지 않았어요.'};
+ reloadFromStorage();if(r.profileRestored&&P.readProfile(store()).status==='empty')profile=null;render();return {ok:true,profileRestored:r.profileRestored}}
+async function downloadRecoveryPoint(){const p=BK.readPoint(store());if(p.status!=='ok')return false;const b=await BK.pointBackup(p.point,P.VERSION);downloadText(b.text,'curiven-recovery-point.json');return true}
 /* Changes made by other tabs (D1/D8). Read-only tabs mirror them. A writing tab should never see its
    records change underneath it; if it does, it stops writing (conflict) instead of overwriting.
    Profile changes are applied without re-rendering an open form, so unsaved input is never replaced. */
