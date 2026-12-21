@@ -194,12 +194,12 @@ test('legacy backups without a checksum are accepted with a warning; undo restor
  const rec=R.readRecords(s),m=B.merge(rec.data,B.diff(rec.data.lessons,c.incoming.lessons));
  const r=await B.commit(s,{baseRaw:rec.raw,next:m.next,profileRaw:s.getItem('profile-key'),profileChanges:true});assert.ok(r.ok);
  s.setItem('profile-key','{"new":true}');assert.ok(B.notePointProfile(s,'{"new":true}'));
- const u=await B.undo(s,'profile-key');assert.equal(u.profileRestored,true);assert.equal(s.getItem('profile-key'),'{"old":true}');
+ const u=await B.undo(s,'profile-key');assert.equal(u.ok,true);assert.equal(u.outcome,'completed');assert.equal(s.getItem('profile-key'),'{"old":true}');
  // Same again, but the learner edits the profile after the restore: undo returns the records and keeps that edit.
  const t=seeded([lesson('z')]);t.setItem('profile-key','{"old":true}');const tr=R.readRecords(t),tb=tr.raw;
  assert.ok((await B.commit(t,{baseRaw:tb,next:B.merge(tr.data,B.diff(tr.data.lessons,c.incoming.lessons)).next,profileRaw:'{"old":true}',profileChanges:true})).ok);
  t.setItem('profile-key','{"new":true}');B.notePointProfile(t,'{"new":true}');t.setItem('profile-key','{"edited later":true}');
- const v=await B.undo(t,'profile-key');assert.equal(v.ok,true);assert.equal(v.profileRestored,false);
+ const v=await B.undo(t,'profile-key');assert.equal(v.ok,false,'a partial undo is not reported as success');assert.equal(v.outcome,'partial_conflict');
  assert.equal(t.getItem('profile-key'),'{"edited later":true}');assert.equal(t.getItem(R.KEY),tb);
 });
 
@@ -226,4 +226,135 @@ test('last-backup note is stored separately and tolerates garbage',async()=>{
  const s=new Mem(),b=await B.buildBackup({data:{lessons:[lesson('a')],active:null},profile:null});
  B.noteBackup(s,b.meta,b.bytes);assert.deepEqual(B.lastBackup(s),{at:b.meta.createdAt,bytes:b.bytes,lessonCount:1});
  s.setItem(B.LAST_KEY,'{oops');assert.equal(B.lastBackup(s),null);assert.equal(s.getItem(R.KEY),null,'learning records untouched');
+});
+
+/* ---------- Undo partial-failure recovery (M2 correction) ---------- */
+const PK='profile-key',OLD='{"version":1,"interests":["독서"]}',NEW='{"version":1,"interests":["천체 관측"]}',OTHER='{"version":1,"interests":["다른 탭"]}';
+/** Storage that counts writes per key; `crashAfter` = key whose successful write "closes the browser" (every later write throws). */
+class Disk extends Mem{
+ constructor(){super();this.writes=new Map();this.crashAfter=null;this.dead=false}
+ setItem(k,v){if(this.dead)throw Error('browser closed');super.setItem(k,v);this.writes.set(k,(this.writes.get(k)||0)+1);if(k===this.crashAfter)this.dead=true}
+ removeItem(k){if(this.dead)throw Error('browser closed');if(this.failing.has(k))throw Error('QuotaExceededError');super.removeItem(k);this.writes.set(k,(this.writes.get(k)||0)+1)}
+ count(k){return this.writes.get(k)||0}
+}
+/** A completed restore that added a record and replaced the profile (OLD → NEW). */
+async function restoredWithProfile(){
+ const s=new Disk();assert.ok(R.writeRecords(s,{lessons:[lesson('a')],active:'a'},null).ok);s.setItem(PK,OLD);const before=s.getItem(R.KEY);
+ const rec=R.readRecords(s),m=B.merge(rec.data,B.diff(rec.data.lessons,[lesson('b')]));
+ const r=await B.commit(s,{baseRaw:rec.raw,next:m.next,profileRaw:OLD,profileChanges:true});assert.ok(r.ok);
+ s.setItem(PK,NEW);assert.ok(B.notePointProfile(s,NEW));
+ assert.equal((await B.recoveryState(s,PK)).state,'applied');
+ return {s,before,after:r.raw};
+}
+const state=async s=>(await B.recoveryState(s,PK));
+
+test('U1 records undone + profile write fails: partial, not success; point kept; retry offered',async()=>{
+ const {s,before}=await restoredWithProfile();s.fail(PK);
+ const u=await B.undo(s,PK);
+ assert.equal(u.ok,false);assert.equal(u.outcome,'partial');assert.deepEqual(u.keys,{records:'done',profile:'pending'});
+ assert.equal(s.getItem(R.KEY),before,'records are back');assert.equal(s.getItem(PK),NEW,'profile unchanged, not half-written');
+ assert.notEqual(s.getItem(B.RP_KEY),null,'recovery point kept');
+ const st=await state(s);assert.equal(st.state,'retry_required');assert.deepEqual(st.keys,{records:'done',profile:'pending'});
+});
+
+test('U2 retry after a partial undo restores the profile',async()=>{
+ const {s,before}=await restoredWithProfile();s.fail(PK);await B.undo(s,PK);s.failing.delete(PK);
+ const u=await B.undo(s,PK);
+ assert.equal(u.ok,true);assert.equal(u.outcome,'completed');assert.equal(s.getItem(PK),OLD);assert.equal(s.getItem(R.KEY),before);
+ assert.equal((await state(s)).state,'completed');
+});
+
+test('U3 a retry never rewrites records that are already back',async()=>{
+ const {s,before}=await restoredWithProfile();s.fail(PK);await B.undo(s,PK);
+ const n=s.count(R.KEY);s.failing.delete(PK);const u=await B.undo(s,PK);
+ assert.equal(u.wrote.records,false);assert.equal(s.count(R.KEY),n,'no records write during the retry');assert.equal(s.getItem(R.KEY),before);
+});
+
+test('U4 browser closed right after the records write: next run re-judges from storage and finishes',async()=>{
+ const {s,before}=await restoredWithProfile();s.crashAfter=R.KEY;
+ const u=await B.undo(s,PK);assert.equal(u.ok,false);
+ s.dead=false;s.crashAfter=null;                      // reopen
+ const p=B.readPoint(s).point;assert.equal(p.undo.records,undefined,'the "records done" note never got written');
+ const st=await state(s);assert.equal(st.state,'retry_required');assert.deepEqual(st.keys,{records:'done',profile:'pending'});
+ const n=s.count(R.KEY),v=await B.undo(s,PK);
+ assert.equal(v.outcome,'completed');assert.equal(s.count(R.KEY),n);assert.equal(s.getItem(R.KEY),before);assert.equal(s.getItem(PK),OLD);
+});
+
+test('U5 profile restored but the progress note fails: still judged complete from storage',async()=>{
+ const {s,before}=await restoredWithProfile();s.crashAfter=PK;
+ const u=await B.undo(s,PK);assert.equal(u.outcome,'completed');assert.equal(u.ok,true);
+ s.dead=false;s.crashAfter=null;
+ assert.equal(B.readPoint(s).point.undo.profile,undefined,'note missing');
+ assert.equal((await state(s)).state,'completed');
+ const n=[s.count(R.KEY),s.count(PK)],v=await B.undo(s,PK);
+ assert.equal(v.alreadyDone,true);assert.deepEqual([s.count(R.KEY),s.count(PK)],n,'nothing rewritten');
+ assert.equal(s.getItem(R.KEY),before);assert.equal(s.getItem(PK),OLD);
+});
+
+test('U6 another tab changes the profile: never overwritten (between attempts and mid-undo)',async()=>{
+ // Between the partial undo and the retry.
+ let {s,before}=await restoredWithProfile();s.fail(PK);await B.undo(s,PK);s.failing.delete(PK);
+ s.setItem(PK,OTHER);
+ let u=await B.undo(s,PK);
+ assert.equal(u.ok,false);assert.equal(u.outcome,'partial_conflict');assert.equal(u.keys.profile,'conflict');
+ assert.equal(s.getItem(PK),OTHER);assert.equal(s.getItem(R.KEY),before);assert.notEqual(s.getItem(B.RP_KEY),null);
+ assert.equal((await state(s)).state,'partial_conflict');
+ assert.equal((await B.undo(s,PK)).outcome,'partial_conflict','repeat: still no overwrite');assert.equal(s.getItem(PK),OTHER);
+ // During one undo, after the records write.
+ ({s,before}=await restoredWithProfile());
+ const real=Disk.prototype.setItem;let hooked=false;
+ s.setItem=function(k,v){real.call(this,k,v);if(k===R.KEY&&!hooked){hooked=true;real.call(this,PK,OTHER)}};
+ u=await B.undo(s,PK);assert.equal(u.outcome,'partial_conflict');assert.equal(s.getItem(PK),OTHER);assert.equal(s.getItem(R.KEY),before);
+});
+
+test('U7 another tab changes records: never overwritten; conflict reported',async()=>{
+ // a) Mid-undo, before the records write → compare-and-swap refuses; profile not touched either.
+ let {s,after}=await restoredWithProfile();const otherRaw=JSON.stringify({lessons:[lesson('a'),lesson('b'),lesson('typed-in-other-tab')],active:'a',rev:99});
+ s.onSet=k=>{if(k===B.RP_KEY){s.onSet=null;s.m.set(R.KEY,otherRaw)}};
+ let u=await B.undo(s,PK);
+ assert.equal(u.ok,false);assert.equal(u.outcome,'conflict');assert.equal(s.getItem(R.KEY),otherRaw);assert.equal(s.getItem(PK),NEW);
+ assert.equal((await state(s)).state,'conflict');assert.equal((await B.undo(s,PK)).outcome,'conflict');assert.equal(s.getItem(R.KEY),otherRaw);
+ // b) After a partial undo, the learner keeps working in another tab; the profile retry leaves those records alone.
+ let before;({s,before}=await restoredWithProfile());s.fail(PK);await B.undo(s,PK);s.failing.delete(PK);
+ const w=R.writeRecords(s,{lessons:[lesson('a'),lesson('new-work')],active:'a'},before);assert.ok(w.ok);
+ u=await B.undo(s,PK);assert.equal(u.outcome,'completed');assert.equal(u.wrote.records,false);
+ assert.equal(s.getItem(R.KEY),w.raw,'new work kept');assert.equal(s.getItem(PK),OLD);
+ // c) Same, but the "records done" note was lost in a crash: cannot prove whose change it is → conflict, no writes.
+ ({s,before}=await restoredWithProfile());s.crashAfter=R.KEY;await B.undo(s,PK);s.dead=false;s.crashAfter=null;
+ const w2=R.writeRecords(s,{lessons:[lesson('a'),lesson('x')],active:'a'},before);assert.ok(w2.ok);
+ const n=s.count(PK);u=await B.undo(s,PK);assert.equal(u.outcome,'conflict');assert.equal(s.count(PK),n);assert.equal(s.getItem(R.KEY),w2.raw);assert.equal(s.getItem(PK),NEW);
+});
+
+test('U8 repeated retries: records written once, no duplicates, no loss',async()=>{
+ const {s,before}=await restoredWithProfile();s.fail(PK);
+ for(let i=0;i<4;i++){const u=await B.undo(s,PK);assert.equal(u.outcome,'partial',`attempt ${i+1}`);assert.equal(s.getItem(PK),NEW)}
+ assert.equal(s.count(R.KEY),3,'seed + restore + exactly one undo write, whatever the retries');
+ s.failing.delete(PK);assert.equal((await B.undo(s,PK)).outcome,'completed');
+ for(let i=0;i<3;i++)assert.equal((await B.undo(s,PK)).alreadyDone,true);
+ assert.equal(s.count(R.KEY),3);assert.equal(s.getItem(R.KEY),before);assert.deepEqual(R.readRecords(s).data.lessons.map(l=>l.id),['a']);assert.equal(s.getItem(PK),OLD);
+});
+
+test('U9 undo again after it completed: no writes, reported as already complete',async()=>{
+ const {s,before}=await restoredWithProfile();assert.equal((await B.undo(s,PK)).outcome,'completed');
+ const snap=JSON.stringify([...s.m]),n=[...s.writes.values()].reduce((a,b)=>a+b,0);
+ const u=await B.undo(s,PK);assert.equal(u.ok,true);assert.equal(u.alreadyDone,true);
+ assert.equal(JSON.stringify([...s.m]),snap);assert.equal([...s.writes.values()].reduce((a,b)=>a+b,0),n);assert.equal(s.getItem(R.KEY),before);
+});
+
+test('U10 damaged recovery state: never guessed into a write',async()=>{
+ // a) Unreadable recovery point.
+ let {s,after}=await restoredWithProfile();s.setItem(B.RP_KEY,'{"version":1,"recordsRaw":');
+ let u=await B.undo(s,PK);assert.equal(u.outcome,'unavailable');assert.equal(s.getItem(R.KEY),after);assert.equal(s.getItem(PK),NEW);
+ assert.equal((await state(s)).state,'corrupt');
+ // b) Damaged progress note: treated as "undo began"; storage decides what is left.
+ let before;({s,before}=await restoredWithProfile());s.fail(PK);await B.undo(s,PK);s.failing.delete(PK);
+ s.setItem(B.RP_KEY,JSON.stringify({...B.readPoint(s).point,undo:'garbage'}));
+ assert.equal((await state(s)).state,'retry_required');u=await B.undo(s,PK);assert.equal(u.outcome,'completed');assert.equal(s.getItem(PK),OLD);assert.equal(s.getItem(R.KEY),before);
+ // c) Profile result never noted (closed between the profile save and the note): not provable → left alone.
+ ({s,before}=await restoredWithProfile());s.setItem(B.RP_KEY,JSON.stringify({...B.readPoint(s).point,profileAfterRaw:undefined}));
+ assert.equal((await state(s)).keys.profile,'unverified');
+ u=await B.undo(s,PK);assert.equal(u.outcome,'partial_conflict');assert.equal(s.getItem(R.KEY),before);assert.equal(s.getItem(PK),NEW);
+ // d) No storage for the start note: nothing written at all.
+ ({s,after}=await restoredWithProfile());s.fail(B.RP_KEY);u=await B.undo(s,PK);
+ assert.equal(u.outcome,'retry');assert.equal(s.getItem(R.KEY),after);assert.equal(s.getItem(PK),NEW);
 });

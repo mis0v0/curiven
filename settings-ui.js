@@ -118,16 +118,24 @@ function renderRestorePreview(box,s){box.replaceChildren();
   out.textContent=change?`복원하면: 탐험 ${data.lessons.length+d.added.length}개 (추가 ${d.added.length} · 파일의 기록으로 바뀜 ${r} · 지워짐 0)${plan.action==='restore'||take?' · 프로필 복원':''}`:'이 파일에는 지금 기록에 더할 내용이 없어요.';
   ok.disabled=!change}
  sum()}
-async function renderRecovery(c){const s=await BK.recoveryState(store());c.replaceChildren();if(s.state==='none'||s.state==='unavailable')return;
+async function renderRecovery(c){const s=await BK.recoveryState(store(),P.PROFILE_KEY);c.replaceChildren();if(s.state==='none'||s.state==='unavailable')return;
  c.append(E('h4','data-head','복구 지점'));
  if(s.state==='corrupt'){c.append(E('p','msg','복구 지점을 읽을 수 없어요. 학습 기록에는 영향이 없어요.'));}
  else{const p=s.point;c.append(E('p','hint',`${fmtWhen(p.createdAt)} 복원 직전의 상태예요: 탐험 ${p.lessonsBefore}개.`));
-  const why={applied:'복원한 뒤로 기록이 바뀌지 않았어요. 복원 전 상태로 정확히 되돌릴 수 있어요.',changed:'복원한 뒤 기록이 바뀌어서 자동으로 되돌리지는 않아요. 필요하면 복구 지점을 파일로 받아 ‘백업 파일 선택’으로 다시 불러오세요. 지금 기록은 지워지지 않아요.',not_applied:'지금 기록은 복원 전 상태와 같아요(복원이 적용되지 않았거나 이미 되돌렸어요).'}[s.state];
-  const m=E('p','hint',why);m.id='recoveryState';m.dataset.state=s.state;c.append(m)}
+  const dl='복원 전 내용이 필요하면 복구 지점을 파일로 받아 ‘백업 파일 선택’으로 불러오세요.';
+  const why={applied:'복원한 뒤로 기록이 바뀌지 않았어요. 복원 전 상태로 정확히 되돌릴 수 있어요.'+(s.keys?.profile==='conflict'||s.keys?.profile==='unverified'?' 프로필은 복원 뒤 바뀌어서 되돌리지 않아요.':''),
+   changed:'복원한 뒤 기록이 바뀌어서 자동으로 되돌리지는 않아요. '+dl+' 지금 기록은 지워지지 않아요.',
+   not_applied:'지금 기록은 복원 전 상태와 같아요(복원이 적용되지 않았어요).',completed:'복원 전 상태로 되돌렸어요.',
+   retry_required:'되돌리기가 끝나지 않았어요. 되돌린 부분은 그대로 두고, 남은 부분만 다시 시도할 수 있어요.',
+   partial_conflict:'학습 기록은 복원 전으로 되돌렸어요. 프로필은 그 사이 다른 곳에서 바뀌어 덮어쓰지 않았어요. '+dl,
+   conflict:'되돌리는 동안 다른 탭이나 창에서 기록이 바뀌어 멈췄어요. 그 변경은 그대로 두었어요. '+dl}[s.state];
+  const m=E('p','hint',why);m.id='recoveryState';m.dataset.state=s.state;c.append(m);
+  if(s.keys&&s.state!=='not_applied'&&s.state!=='applied'&&s.state!=='changed'){const K={done:'되돌림',pending:'다시 시도 필요',conflict:'다른 곳에서 바뀜 · 그대로 둠',unverified:'확인할 수 없음 · 그대로 둠',original:'복원 전과 같음'};
+   const k=E('p','hint',`학습 기록: ${K[s.keys.records]||s.keys.records}`+(s.keys.profile!=='none'?` · 프로필: ${K[s.keys.profile]||s.keys.profile}`:''));k.id='recoveryKeys';c.append(k)}}
  const act=E('div','actions');
- if(s.state==='applied'){const u=button('복원 전으로 되돌리기',async()=>{u.disabled=true;const r=await undoRestore();dataStatus(r.ok?'복원 전 상태로 되돌렸어요.'+(r.profileRestored===false?' 프로필은 복원 뒤 바뀌었거나 되돌릴 수 없어서 지금 그대로 두었어요.':''):r.error,r.ok);renderRecovery(c)},'btn secondary');u.id='undoRestore';act.append(u)}
+ if(s.state==='applied'||s.state==='retry_required'){const u=button(s.state==='applied'?'복원 전으로 되돌리기':'되돌리기 다시 시도',async()=>{u.disabled=true;const r=await undoRestore();dataStatus(r.message||r.error,r.ok);renderRecovery(c)},'btn secondary');u.id=s.state==='applied'?'undoRestore':'retryUndo';act.append(u)}
  if(s.state!=='corrupt'){const dl=button('복구 지점 파일로 받기',async()=>{if(!await downloadRecoveryPoint())dataStatus('복구 지점을 읽지 못했어요.',false)},'btn secondary');dl.id='downloadRecovery';act.append(dl)}
- const rm=button('복구 지점 지우기',()=>{if(!confirm('복구 지점을 지울까요? 학습 기록은 바뀌지 않지만, 마지막 복원을 되돌릴 수 없게 돼요.'))return;BK.clearPoint(store());renderRecovery(c);dataStatus('복구 지점을 지웠어요.',true)},'btn secondary');rm.id='clearRecovery';act.append(rm);
+ const rm=button('복구 지점 지우기',()=>{if(!confirm(s.state==='retry_required'?'되돌리기가 아직 끝나지 않았어요. 복구 지점을 지우면 남은 부분을 되돌릴 수 없어요. 그래도 지울까요? 학습 기록은 바뀌지 않아요.':'복구 지점을 지울까요? 학습 기록은 바뀌지 않지만, 마지막 복원을 되돌릴 수 없게 돼요.'))return;BK.clearPoint(store());renderRecovery(c);dataStatus('복구 지점을 지웠어요.',true)},'btn secondary');rm.id='clearRecovery';act.append(rm);
  c.append(act)}
 
 (function wire(){const d=settingsDlg();if(!d)return;

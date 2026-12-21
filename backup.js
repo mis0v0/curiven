@@ -25,6 +25,7 @@
  const R=(typeof module==='object'&&module.exports)?require('./records.js'):root.CuriRecords;
  const FORMAT='curiven-v01',VERSION=2,ALGORITHM='SHA-256';
  const RP_KEY=R.KEY+'.restore-point',LAST_KEY=R.KEY+'.last-backup';
+ const PROFILE_KEY='curiven-profile-v1'; // profile.js PROFILE_KEY; callers pass it explicitly, this is only the default
  const LIMITS={fileBytes:25*1024*1024,lessons:10000,idChars:200,depth:200};
  const NOTE='SHA-256은 이 파일이 만들어진 뒤 바뀌거나 손상됐는지 확인하는 값이에요. 누가 만들었는지나 내용이 맞는지는 증명하지 않아요.';
 
@@ -169,25 +170,78 @@
   try{const p=JSON.parse(raw);if(isObj(p)&&p.version===1&&(p.recordsRaw===null||typeof p.recordsRaw==='string')&&typeof p.expectedSha256==='string')return {status:'ok',point:p}}catch{}
   return {status:'corrupt'};
  }
- /** none | corrupt | not_applied (records are the pre-restore bytes) | applied (exactly what the restore wrote: undo is
-     safe) | changed (the learner changed records since: download only). */
- async function recoveryState(storage){
-  const r=readPoint(storage);if(r.status!=='ok')return {state:r.status};
-  let cur;try{cur=storage.getItem(R.KEY)}catch{return {state:'unavailable',point:r.point}}
-  if(cur===r.point.recordsRaw)return {state:'not_applied',point:r.point};
-  if(cur!=null&&await sha256Hex(cur)===r.point.expectedSha256)return {state:'applied',point:r.point,raw:cur};
-  return {state:'changed',point:r.point};
+ /* Undo state, decided per stored key from the values actually in storage every time it is asked, so a browser that
+    closes between a write and the note about it is re-judged correctly on the next run. `point.undo` only records that
+    an undo began and which keys it finished; it never overrides what storage shows.
+      records: original (pre-restore bytes, undo not begun) | pending (exactly what the restore wrote) |
+               done (pre-restore bytes after an undo began, or changed after being marked done) | conflict (anything else)
+      profile: none (restore did not change it) | original | pending (exactly what the restore wrote) | done |
+               conflict (changed by someone else) | unverified (restore may have changed it but its result was never noted)
+    Overall: not_applied | applied (undo available) | retry_required (undo began, a key is still pending) |
+             completed | partial_conflict (records undone, profile changed by someone else: left alone) |
+             conflict (records changed by someone else during an undo) | changed (records changed after the restore). */
+ async function keyStates(storage,p,profileKey){
+  const started=Object.hasOwn(p,'undo'),marks=isObj(p.undo)?p.undo:{};
+  let rec,recRaw;
+  try{recRaw=storage.getItem(R.KEY)}catch{return null}
+  if(recRaw===p.recordsRaw)rec=started?'done':'original';
+  else if(recRaw!=null&&await sha256Hex(recRaw)===p.expectedSha256)rec='pending';
+  else rec=marks.records==='done'?'done':'conflict';
+  let prof='none';
+  if(p.profileChanges===true){
+   let cur;try{cur=storage.getItem(profileKey)}catch{return null}
+   const after=typeof p.profileAfterRaw==='string'?p.profileAfterRaw:undefined;
+   if(cur===(p.profileRaw??null))prof=started?'done':'original';
+   else if(after!==undefined&&cur===after)prof='pending';
+   else prof=marks.profile==='done'?'done':after===undefined?'unverified':'conflict';
+  }
+  return {started,records:rec,profile:prof,recordsRaw:recRaw};
  }
- /** Puts the pre-restore bytes back (and the pre-restore profile when the restore changed it). Only in state 'applied'. */
- async function undo(storage,profileKey){
-  const s=await recoveryState(storage);if(s.state!=='applied')return fail('not_applicable',{state:s.state});
-  const w=R.writeRaw(storage,s.point.recordsRaw,s.raw);if(!w.ok)return fail(w.reason==='conflict'?'changed':'write_failed');
-  // The profile goes back only while it is still exactly what the restore wrote; a later edit by the learner is kept.
-  let profileRestored=null;const p=s.point;
-  if(p.profileChanges){let cur;try{cur=storage.getItem(profileKey)}catch{}
-   if(typeof p.profileAfterRaw!=='string'||cur!==p.profileAfterRaw)profileRestored=false;
-   else try{if(p.profileRaw==null)storage.removeItem(profileKey);else storage.setItem(profileKey,p.profileRaw);profileRestored=true}catch{profileRestored=false}}
-  return {ok:true,raw:p.recordsRaw,profileRestored};
+ function overall(k){
+  if(!k.started)return k.records==='original'?'not_applied':k.records==='pending'?'applied':'changed';
+  if(k.records==='conflict')return 'conflict';
+  if(k.records==='pending'||k.profile==='pending')return 'retry_required';
+  if(k.profile==='conflict'||k.profile==='unverified')return 'partial_conflict';
+  return 'completed';
+ }
+ async function recoveryState(storage,profileKey=PROFILE_KEY){
+  const r=readPoint(storage);if(r.status!=='ok')return {state:r.status};
+  const k=await keyStates(storage,r.point,profileKey);if(!k)return {state:'unavailable',point:r.point};
+  return {state:overall(k),keys:{records:k.records,profile:k.profile},point:r.point,raw:k.recordsRaw};
+ }
+ /** Best-effort progress note; storage stays the source of truth, so a failed note is harmless. */
+ function markUndo(storage,patch){const r=readPoint(storage);if(r.status!=='ok')return false;
+  try{storage.setItem(RP_KEY,JSON.stringify({...r.point,undo:{...(isObj(r.point.undo)?r.point.undo:{}),...patch}}));return true}catch{return false}}
+ /** Undo the last restore, one key at a time; safe to repeat. A key is written only while it still holds exactly what
+     the restore wrote; a key already back is not written again; anything changed by someone else is left alone.
+     outcome: completed | partial (records back, profile still pending: retry) | partial_conflict | retry (nothing
+     changed, retry) | conflict | unavailable. `ok` is true only for completed. The recovery point is never deleted. */
+ async function undo(storage,profileKey=PROFILE_KEY,{now=new Date()}={}){
+  const s=await recoveryState(storage,profileKey);
+  const done=(outcome,extra)=>({ok:outcome==='completed',outcome,...extra});
+  if(s.state==='completed')return done('completed',{state:s.state,keys:s.keys,alreadyDone:true});
+  if(s.state==='partial_conflict'||s.state==='conflict')return done(s.state,{state:s.state,keys:s.keys});
+  if(s.state!=='applied'&&s.state!=='retry_required')return done('unavailable',{state:s.state,keys:s.keys});
+  const p=s.point;
+  // Note the start first: without it, records put back could not be told apart from a restore that never happened.
+  if(!Object.hasOwn(p,'undo')&&!markUndo(storage,{startedAt:new Date(now).toISOString()}))return done('retry',{reason:'no_space',state:s.state,keys:s.keys});
+  let wrote={records:false,profile:false};
+  if(s.keys.records==='pending'){
+   const w=R.writeRaw(storage,p.recordsRaw,s.raw);
+   if(!w.ok){const st=await recoveryState(storage,profileKey);return done(w.reason==='conflict'?'conflict':'retry',{reason:w.reason,state:st.state,keys:st.keys,wrote})}
+   wrote.records=true;markUndo(storage,{records:'done'});
+  }
+  if(s.keys.profile==='pending'){
+   let cur;try{cur=storage.getItem(profileKey)}catch{cur=undefined}
+   if(cur===p.profileAfterRaw){
+    try{if(p.profileRaw==null)storage.removeItem(profileKey);else storage.setItem(profileKey,p.profileRaw);wrote.profile=true}catch{}
+    let back;try{back=storage.getItem(profileKey)}catch{}
+    if(back===(p.profileRaw??null))markUndo(storage,{profile:'done'});
+   }
+  }
+  const st=await recoveryState(storage,profileKey);
+  const outcome={completed:'completed',retry_required:wrote.records||st.keys?.records==='done'?'partial':'retry',partial_conflict:'partial_conflict',conflict:'conflict'}[st.state]||'unavailable';
+  return done(outcome,{state:st.state,keys:st.keys,wrote});
  }
  /** After the profile write of a restore: the exact stored profile it produced (null = the profile was not changed). */
  function notePointProfile(storage,afterRaw){const r=readPoint(storage);if(r.status!=='ok')return false;
