@@ -65,20 +65,28 @@ test('D1: two real tabs — single writer, explicit takeover, lessons from both 
  assert.deepEqual(t.errors,[]);await t.ctx.close();
 });
 
-test('D1: same lesson edited concurrently without Web Locks — conflict is detected, never overwritten',async()=>{
- // Block storage events in tab B so its write goes through the revision check itself (worst case).
- const t=await context({init:NO_LOCKS+seedLesson(1)+`if(location.hash==='#mute')addEventListener('storage',e=>e.stopImmediatePropagation(),true);`});
- const a=await t.page();const b=await t.ctx.newPage();b.on('dialog',d=>d.accept());await b.goto(URL+'#mute');await b.waitForSelector('#prediction');
- await a.waitForSelector('#prediction');
- await a.fill('#prediction','A의 예상');await a.click('text=예상 남기고 계속하기 →');
- await b.fill('#prediction','B의 예상(오래된 상태에서)');await b.click('text=예상 남기고 계속하기 →');
- await b.waitForSelector('#conflictCard');
- assert.equal((await stored(a)).lessons[0].prediction,'A의 예상','A’s committed update kept');
- await b.click('text=최신 기록 불러오기');await b.waitForSelector('.concept .opt');      // B now shows A’s state (stage 2)
- assert.equal((await stored(b)).lessons[0].prediction,'A의 예상');
- // With events delivered (normal case) the stale tab is told immediately.
- const c=await t.page();await a.click('#nav button:nth-child(2)');await a.fill('#prediction','A 수정');await a.click('text=예상 남기고 계속하기 →');
- await c.waitForSelector('#conflictCard');assert.equal((await stored(a)).lessons[0].prediction,'A 수정');
+test('D1: without Web Locks no tab writes; a writer whose view is stale detects the change and never overwrites it',async()=>{
+ // (a) No Web Locks: single-writer cannot be established, so every tab is read-only (M2 policy) — nothing can be overwritten.
+ let t=await context({init:NO_LOCKS+seedLesson(1)});
+ const a=await t.page(),b=await t.page();const before=await a.evaluate(k=>localStorage.getItem(k),KEY);
+ for(const p of [a,b]){await p.waitForSelector('#readerCard[data-reason="no-locks"]');assert.equal(await p.evaluate(()=>persist()),false)}
+ assert.equal(await a.evaluate(k=>localStorage.getItem(k),KEY),before);assert.deepEqual(t.errors,[]);await t.ctx.close();
+ // (b) The writer's revision check still catches a write it did not see (worst case: its storage events are muted).
+ t=await context({init:seedLesson(1)+`if(location.hash==='#mute')addEventListener('storage',e=>e.stopImmediatePropagation(),true);`});
+ const w=await t.ctx.newPage();w.on('pageerror',e=>t.errors.push(e.message));w.on('dialog',d=>d.accept());await w.goto(URL+'#mute');await w.waitForSelector('#prediction');
+ const other=await t.ctx.newPage();await other.goto(URL+'records.js');   // a non-cooperating writer (another program, an older build)
+ await other.evaluate(k=>{const v=JSON.parse(localStorage.getItem(k));v.lessons[0].prediction='A의 예상';localStorage.setItem(k,JSON.stringify(v))},KEY);
+ await w.fill('#prediction','B의 예상(오래된 상태에서)');await w.click('text=예상 남기고 계속하기 →');
+ await w.waitForSelector('#conflictCard');
+ assert.equal((await stored(other)).lessons[0].prediction,'A의 예상','the change it did not see is kept');
+ await w.click('text=최신 기록 불러오기');await w.waitForSelector('#prediction');
+ assert.equal(await w.inputValue('#prediction'),'A의 예상','after reloading, the latest stored state is shown');
+ assert.equal((await stored(w)).lessons[0].prediction,'A의 예상');
+ await w.close();
+ // (c) With events delivered (normal case) the stale writer is told immediately, before it tries to save.
+ const c=await t.page();await c.waitForSelector('#prediction');
+ await other.evaluate(k=>{const v=JSON.parse(localStorage.getItem(k));v.lessons[0].prediction='A 수정';localStorage.setItem(k,JSON.stringify(v))},KEY);
+ await c.waitForSelector('#conflictCard');assert.equal((await stored(other)).lessons[0].prediction,'A 수정');
  assert.deepEqual(t.errors,[]);await t.ctx.close();
 });
 
@@ -126,13 +134,19 @@ test('D8: profile edits reach other tabs; open forms keep unsaved input; AI uses
  await b.fill('#prediction','아직 저장 안 한 예상');await a.click('text=이 탭에서 계속하기');
  await b.waitForSelector('#readerCard');assert.match(await b.textContent('#orphanInputs'),/아직 저장 안 한 예상/);
  await t.ctx.close();
- // (c) no Web Locks: an open settings form is not replaced; the next request still uses the committed profile.
- t=await context({init:NO_LOCKS});const x=await t.page();const y=await t.page();
- await openSettings(y,'profile');await y.fill('#nickname','입력 중인 별명');
- await openSettings(x,'profile');await x.fill('#interestInput','천체 관측');await x.press('#interestInput','Enter');await x.click('text=변경 사항 저장');
- await y.waitForFunction(()=>/다른 탭에서 프로필이 바뀌었어요/.test(document.querySelector('#profileStatus').textContent));
- assert.equal(await y.inputValue('#nickname'),'입력 중인 별명','unsaved input kept');
- await y.click('#settingsBack');await startTopic(y,'미분');
+ // (c) no Web Locks: no tab can write the profile (M2 policy), so no tab can overwrite another tab's profile.
+ t=await context({init:NO_LOCKS});const x=await t.page();const y=await t.page();const pBefore=await x.evaluate(k=>localStorage.getItem(k),PKEY);
+ for(const p of [x,y]){await p.waitForSelector('#readerCard[data-reason="no-locks"]');assert.equal(await p.evaluate(()=>saveProfile({...profile,interests:['천체 관측']})),'readonly')}
+ await openSettings(x,'profile');assert.equal(await x.isDisabled('text=변경 사항 저장'),true);
+ assert.equal(await y.evaluate(k=>localStorage.getItem(k),PKEY),pBefore);
+ assert.deepEqual(t.errors,[]);await t.ctx.close();
+ // (d) profile changed from outside while the writer's settings form is open: the form is not replaced; the next request uses the committed profile.
+ t=await context();const z=await t.page();const ext=await t.ctx.newPage();await ext.goto(URL+'records.js');
+ await openSettings(z,'profile');await z.fill('#nickname','입력 중인 별명');
+ await ext.evaluate(k=>{const v=JSON.parse(localStorage.getItem(k));v.interests.push('천체 관측');v.updatedAt++;localStorage.setItem(k,JSON.stringify(v))},PKEY);
+ await z.waitForFunction(()=>/다른 탭에서 프로필이 바뀌었어요/.test(document.querySelector('#profileStatus').textContent));
+ assert.equal(await z.inputValue('#nickname'),'입력 중인 별명','unsaved input kept');
+ await z.click('#settingsBack');await startTopic(z,'미분');
  assert.deepEqual(t.ai.at(-1).body.profile.interests,['추리 소설','천체 관측']);
  assert.deepEqual(t.errors,[]);await t.ctx.close();
 });
