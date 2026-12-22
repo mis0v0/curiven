@@ -9,8 +9,10 @@ REPO=https://github.com/openai/sign-in-with-chatgpt-devkit.git
 COMMIT=0a36fefeb913055c8c7a1a29b63d82b96b2e841a
 DEST="${CURIVEN_SIWC_DIR:-$HOME/.local/opt/siwc-devkit-0a36fef}"
 
-command -v node >/dev/null || { echo "Node.js 22.12+ is required" >&2; exit 1; }
-node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=12)?0:1)' || { echo "Node.js 22.12+ is required" >&2; exit 1; }
+# The Node.js that builds and tests the SDK (the first `node` on PATH, as npm uses it) must meet the same policy the
+# bridge enforces at run time; the policy lives only in chatgpt_bridge.py (NODE_MAJOR, NODE_MIN).
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+env -u CURIVEN_NODE python3 "$ROOT/chatgpt_bridge.py" --check-node || { echo "See .tool-versions for the pinned Node.js version." >&2; exit 1; }
 
 if [ ! -d "$DEST/.git" ]; then git clone --quiet "$REPO" "$DEST"; fi
 cd "$DEST"

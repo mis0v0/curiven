@@ -79,6 +79,13 @@ export function serve(handle, input, output) {
 }
 
 async function main() {
+  // chatgpt_bridge.py checked this Node.js before starting it and passes the version it accepted. Running under any
+  // other version (the executable changed in between) refuses before reading stdin or loading the SDK.
+  const expect = process.env.CURIVEN_NODE_EXPECT;
+  if (expect && process.versions.node !== expect) {
+    process.stdout.write(JSON.stringify({ id: 0, ok: false, error: { code: 'node_mismatch', message: '확인한 Node.js와 실행된 Node.js가 달라 ChatGPT 연결을 시작하지 않았어요.', retryable: false } }) + '\n');
+    process.exit(2);
+  }
   if (testMode()) guardNetwork();   // started by a test: loopback only, and keychain.mjs refuses the real Keychain
   const sdkDir = process.env.CURIVEN_SIWC_DIR, storageDir = process.env.CURIVEN_CHATGPT_DIR;
   if (!sdkDir || !isAbsolute(sdkDir) || !storageDir || !isAbsolute(storageDir)) {
