@@ -97,11 +97,13 @@ test('constellation: every visible label has a plate above the lines, and no lin
   const plates=await page.$$eval('#atlasSvg .atlas-node-label',ts=>ts.filter(t=>getComputedStyle(t).display!=='none').map(t=>{const p=t.previousElementSibling;
    return {label:t.textContent,plate:!!p?.classList.contains('atlas-label-plate'),hidden:p?.getAttribute('aria-hidden'),inStars:!!t.closest('g.atlas-star')}}));
   assert.ok(plates.length>=10);for(const p of plates)assert.ok(p.plate&&p.hidden==='true'&&p.inStars,JSON.stringify(p));
-  await page.addStyleTag({content:'#atlasSvg text{fill:transparent!important;stroke:none!important}'});await page.waitForTimeout(80);
+  // Test-only: hide label text to see what is drawn under it. A constructed stylesheet, since the page's CSP refuses inline <style>.
+  await page.evaluate(()=>{const s=new CSSStyleSheet();s.replaceSync('#atlasSvg text{fill:transparent!important;stroke:none!important}');document.adoptedStyleSheets=[...document.adoptedStyleSheets,s]});await page.waitForTimeout(80);
   const boxes=await page.evaluate(()=>{const v=document.querySelector('.atlas-sky').getBoundingClientRect();return [...document.querySelectorAll('#atlasSvg text')].filter(t=>getComputedStyle(t).display!=='none').map(t=>{const r=t.getBoundingClientRect();return {t:t.textContent,x:r.left,y:r.top,w:r.width,h:r.height}}).filter(b=>b.w>0&&b.x>=v.left&&b.y>=v.top&&b.x+b.w<=v.right&&b.y+b.h<=v.bottom)});
   const buf=await page.screenshot();
-  const hits=await page.evaluate(async({b64,boxes})=>{const img=new Image();img.src='data:image/png;base64,'+b64;await img.decode();const cv=document.createElement('canvas');cv.width=img.width;cv.height=img.height;const g=cv.getContext('2d');g.drawImage(img,0,0);const sc=img.width/innerWidth;
-   return boxes.map(b=>{const d=g.getImageData(Math.round(b.x*sc)+2,Math.round(b.y*sc)+2,Math.max(1,Math.round(b.w*sc)-4),Math.max(1,Math.round(b.h*sc)-4)).data;let n=0;for(let i=0;i<d.length;i+=4)if((d[i]+d[i+1]+d[i+2])/3>40)n++;return {t:b.t,n}}).filter(x=>x.n>3)},{b64:buf.toString('base64'),boxes});
+  const vw=await page.evaluate(()=>innerWidth),scratch=await ctx.newPage();   // decode the screenshot on a blank page: the CURIVEN page's CSP allows no data: images
+  const hits=await scratch.evaluate(async({b64,boxes,vw})=>{const img=new Image();img.src='data:image/png;base64,'+b64;await img.decode();const cv=document.createElement('canvas');cv.width=img.width;cv.height=img.height;const g=cv.getContext('2d');g.drawImage(img,0,0);const sc=img.width/vw;
+   return boxes.map(b=>{const d=g.getImageData(Math.round(b.x*sc)+2,Math.round(b.y*sc)+2,Math.max(1,Math.round(b.w*sc)-4),Math.max(1,Math.round(b.h*sc)-4)).data;let n=0;for(let i=0;i<d.length;i+=4)if((d[i]+d[i+1]+d[i+2])/3>40)n++;return {t:b.t,n}}).filter(x=>x.n>3)},{b64:buf.toString('base64'),boxes,vw});await scratch.close();
   assert.ok(boxes.length>=5,'labels measured: '+boxes.length);assert.deepEqual(hits,[],`line pixels inside labels at ${viewport.width}px`);
   assert.deepEqual(errors,[]);await ctx.close()}
  // overview (“한눈에 보기”, needs a tall map): concept labels are hidden, and so are their plates; exploration names keep theirs

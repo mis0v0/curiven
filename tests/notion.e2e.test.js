@@ -268,7 +268,7 @@ test('check finds a trashed, deleted or unreachable page: archived / unavailable
 });
 
 test('static: auto-save is called only from the first completion; the UI never builds an overwrite',()=>{
- const html=fs.readFileSync(path.join(ROOT,'index.html'),'utf8'),ui=fs.readFileSync(path.join(ROOT,'notion-ui.js'),'utf8');
+ const html=['index.html','app.js'].map(f=>fs.readFileSync(path.join(ROOT,f),'utf8')).join('\n'),ui=fs.readFileSync(path.join(ROOT,'notion-ui.js'),'utf8');
  assert.doesNotMatch(ui,/'overwrite'|expectedRemote/,'no request with mode "overwrite" can be built by the UI');
  assert.doesNotMatch(ui,/노트 업데이트|덮어쓰기/,'no update or overwrite action is offered');
  const calls=[...html.matchAll(/notionAfterComplete\(/g)];assert.equal(calls.length,1);

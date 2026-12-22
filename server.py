@@ -903,7 +903,14 @@ def check_isolation():
         print('CURIVEN test mode: refusing to start — ' + '; '.join(problems), file=sys.stderr, flush=True); sys.exit(78)
 if __name__ == '__main__': check_isolation()
 NOTION = notion_link.NotionLink()
-STATIC = ('/', '/index.html', '/constellation.css', '/constellation.js', '/profile.js', '/records.js', '/backup.js', '/learning.js', '/boundary.js', '/boundary-ui.js', '/boundary.css', '/tutor.js', '/tutor-ui.js', '/notes.js', '/concept-note.js', '/journey.js', '/tutor.css', '/settings-ui.js', '/settings.css', '/notion-ui.js', '/concept-ui.js', '/material.js', '/material-ui.js', '/home-ui.js', '/tokens.css', '/copy.js', '/atlas-layout.js')
+STATIC = ('/', '/index.html', '/constellation.css', '/constellation.js', '/profile.js', '/records.js', '/backup.js', '/learning.js', '/boundary.js', '/boundary-ui.js', '/boundary.css', '/tutor.js', '/tutor-ui.js', '/notes.js', '/concept-note.js', '/journey.js', '/tutor.css', '/settings-ui.js', '/settings.css', '/notion-ui.js', '/concept-ui.js', '/material.js', '/material-ui.js', '/home-ui.js', '/tokens.css', '/copy.js', '/atlas-layout.js', '/app.js', '/app.css')
+
+
+# Every response. The page is the server's own static files: no inline script or style, no style attributes, no eval,
+# no external origin. Styles set through the CSSOM (element.style) are not affected by style-src. Nothing loads images,
+# fonts, media, frames or workers, so default-src 'none' covers them; downloads use blob: links (a navigation, not a load).
+CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+       "base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'")
 
 
 class LoopbackHTTPServer(ThreadingHTTPServer):
@@ -931,7 +938,7 @@ class Handler(BaseHTTPRequestHandler):
     def _security_headers(self):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('X-Frame-Options', 'DENY')
-        self.send_header('Content-Security-Policy', "frame-ancestors 'none'")
+        self.send_header('Content-Security-Policy', CSP)
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
         self.send_header('Cache-Control', 'no-store')

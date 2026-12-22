@@ -6,6 +6,7 @@ const CONFIG=path.join(os.homedir(),'.config','curiven');
 const SDK=path.join(os.homedir(),'.local','opt');   // where tools/setup-chatgpt-sdk.sh installs the official SDK
 const related=(p,root)=>{p=path.resolve(p);root=path.resolve(root);return p===root||p.startsWith(root+path.sep)||root.startsWith(p+path.sep)};
 require('./netguard.js');   // this test process: loopback only
+require('./csp_guard.js');  // browser tests: any CSP violation on a normal page fails the test
 /** Also isolates ChatGPT: a fresh credential folder, an SDK folder that does not exist (so the real bridge never
     starts and no sign-in or model call can happen), and no inherited CURIVEN_CHATGPT_*, CURIVEN_SIWC_*, CURIVEN_NODE
     or OPENAI_* values. */

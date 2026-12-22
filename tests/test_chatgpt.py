@@ -170,7 +170,7 @@ class LocalSecurity(LiveServer):
             self.assertEqual(chatgpt_bridge.storage_dir(), Path.home() / '.config' / 'curiven' / 'chatgpt')   # production default (path only; nothing is read)
 
     def test_no_codex_or_cookie_credentials_referenced(self):
-        for f in ['server.py', 'chatgpt_bridge.py', 'chatgpt/bridge.mjs', 'chatgpt/keychain.mjs', 'index.html']:
+        for f in ['server.py', 'chatgpt_bridge.py', 'chatgpt/bridge.mjs', 'chatgpt/keychain.mjs', 'index.html', 'app.js']:
             src = (ROOT / f).read_text()
             for bad in ['.codex', 'auth.json"', 'chatgpt.com/backend-api', 'document.cookie', '__Secure-next-auth']:
                 self.assertNotIn(bad, src, f'{f} references {bad}')

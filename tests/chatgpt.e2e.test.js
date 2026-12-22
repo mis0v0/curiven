@@ -5,6 +5,7 @@
 //   NODE_PATH=/dir/node_modules node --test tests/chatgpt.e2e.test.js
 'use strict';
 const {isolatedEnv}=require('./isolation.js');
+const {expectViolations,violations}=require('./csp_guard.js');
 const {openSettings,closeSettings,importFile,clickExport}=require('./ui_helpers.js');
 const test=require('node:test');
 const assert=require('node:assert/strict');
@@ -141,12 +142,13 @@ test('real server: a hostile page on another origin cannot use or read CURIVEN',
  assert.ok(seen.some(([m,p,c])=>m==='POST'&&p==='/api/ai'&&c===403),'simple cross-origin POST reached the server and was refused');
  assert.ok(seen.some(([m,p,c])=>m==='POST'&&p==='/api/chatgpt/connect'&&c===403),'cross-site form cannot start sign-in');
  assert.equal(seen.filter(([m,p])=>m==='POST'&&p==='/api/ai').length,1,'the CSRF-guessing JSON POST was never sent');
- const framed=await browser.newContext();const fp=await framed.newPage();
+ const framed=await browser.newContext();expectViolations(framed);const fp=await framed.newPage();   // the framing is blocked on purpose
  await fp.goto(`http://127.0.0.1:${evilPort}/`);
  await fp.evaluate(base=>{const f=document.createElement('iframe');f.src=base+'/';f.id='x';document.body.append(f)},BASE);await fp.waitForTimeout(800);
  const inner=fp.frames().find(f=>f.url().startsWith(BASE));
  const html=inner?await inner.content().catch(()=>''):'';
  assert.ok(!html.includes('curiven-csrf'),'CURIVEN cannot be framed by another origin');
+ assert.ok(violations(framed).some(v=>/frame-ancestors 'none'/.test(v)),'the browser reports the framing as blocked by frame-ancestors');
  await framed.close();await ctx.close();
 });
 
