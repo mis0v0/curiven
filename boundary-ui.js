@@ -83,7 +83,11 @@ async function requestBoundaryFeedback(l){const b=l.boundary;if(busy||!canWrite(
  const find=()=>{const cur=data.lessons.find(x=>x.id===id),ex=cur?.boundary?.explanation;return ex&&ex.at===at&&ex.text===text?[cur,ex]:[]};
  try{const r=await api('feedback',{lesson:window.CuriBoundary.feedbackLesson(b),text,profile:P.aiPayload(latestProfile())},ctl.signal);
   const f=L.validateFeedback({...r.data,reviewer:{provider:r.provider,model:r.model,at:Date.now()}},b.content.concepts.map(c=>c.id),text);
-  if(inflight.get(key)!==ctl)return;const [cur,ex]=find();if(!ex||!canWrite())return;ex.feedback=f;delete ex.feedbackError;track(cur,'경계 설명에 AI 피드백 받음')}
+  if(inflight.get(key)!==ctl)return;const [cur,ex]=find();if(!ex||!canWrite())return;
+  // First-copy slot only: a non-null stored feedback that fails validation is moved to feedbackUnreadable before a new review replaces it,
+  // if that field is absent. Unlike the main explanation, falsy non-null values are kept here. A later value once the slot exists is not kept.
+  if(ex.feedback!=null&&!('feedbackUnreadable' in ex))try{L.validateFeedback(ex.feedback,b.content.concepts.map(c=>c.id),text)}catch{ex.feedbackUnreadable=ex.feedback}
+  ex.feedback=f;delete ex.feedbackError;track(cur,'경계 설명에 AI 피드백 받음')}
  catch(e){if(inflight.get(key)!==ctl)return;const [,ex]=find();if(ex&&canWrite()){ex.feedbackError=String(e.message||e).slice(0,300);persist()}afterAiError(e)}
  finally{if(inflight.get(key)===ctl){inflight.delete(key);busy=false}const cur=current();if(cur?.id===id&&!view)render()}}
 

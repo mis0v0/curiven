@@ -176,6 +176,21 @@ test('AI feedback failure on the boundary explanation keeps the text and offers 
  assert.deepEqual(t.errors,[]);await t.ctx.close();
 });
 
+test('stored boundary feedback this page cannot read: a new review is stored, the unreadable original is kept aside',async()=>{
+ const t=await open(DEV),p=await t.page();
+ await startPilot(p);await predictions(p,[['S1','다시 연결 안 될 것 같아요'],['S2','이것도 안 될 것 같아요']]);await toExplain(p);
+ await p.fill('#b-explain',B_TEXT);await p.locator('#bExplain').locator('text=설명 저장 + AI 검토').click();await p.waitForSelector('#bExplain .fb-provenance');
+ // Synthetic: the saved feedback becomes a value this version cannot read (damaged, or a form it does not know).
+ const BAD={schema:2,summary:'',unknownPart:{kept:'원래 저장된 값'}};
+ await p.evaluate(([k,bad])=>{const s=JSON.parse(localStorage.getItem(k));s.lessons[0].boundary.explanation.feedback=bad;localStorage.setItem(k,JSON.stringify(s))},[KEY,BAD]);
+ await p.reload();await p.waitForFunction(()=>/형식이 올바르지 않아/.test(document.querySelector('#bFeedbackState')?.textContent||''));
+ await p.click('#bFeedbackRetry');await p.waitForSelector('#bExplain .fb-provenance');
+ const ex=(await stored(p)).lessons[0].boundary.explanation;
+ assert.equal(ex.text,B_TEXT);assert.equal(typeof ex.feedback.summary,'string');assert.ok(ex.feedback.summary.length>0,'the new review is stored');
+ assert.deepEqual(ex.feedbackUnreadable,BAD,'the value it replaced is kept exactly as it was stored');
+ assert.deepEqual(t.errors,[]);await t.ctx.close();
+});
+
 test('cross-tab takeover while typing a prediction: the other tab gets the lock, typed text is not lost',async()=>{
  const t=await open(),a=await t.page();await startPilot(a);
  await a.fill('#b-pred-S1','아직 저장하지 않은 내 예측이에요');

@@ -328,6 +328,9 @@ async function requestFeedback(l,draft){if(busy||!canWrite())return;busy=true;co
  const find=()=>{const cur=data.lessons.find(x=>x.id===id);return cur?[cur,cur.drafts.find(x=>x.at===draft.at&&x.text===draft.text)]:[]};
  try{const r=await api('feedback',{lesson:L.feedbackPayload(l.lesson),context:L.learningContext(l),text:draft.text,profile:P.aiPayload(latestProfile())},ctl.signal);
   const f=L.validateFeedback({...r.data,reviewer:{provider:r.provider,model:r.model,at:Date.now()}},l.lesson.concepts.map(c=>c.id),draft.text);if(inflight.get(key)!==ctl)return;const [cur,dr]=find();if(!dr||!canWrite())return;
+  // First-copy slot only: an unreadable ('invalid') stored feedback is moved to feedbackUnreadable before a new review replaces it,
+  // if that field is absent. Not kept: falsy values (false/0/"", classed 'none'), a later value once the slot exists, the lesson copy (cur.feedback).
+  if(dr.feedback!=null&&draftFeedback(dr,l.lesson.concepts.map(c=>c.id)).state==='invalid'&&!('feedbackUnreadable' in dr))dr.feedbackUnreadable=dr.feedback;
   const stamped=L.stampFeedback(f);dr.feedback=stamped;delete dr.feedbackError;cur.feedback=stamped;cur.feedbackFor=dr.at;track(cur,'AI 피드백 받음');
   announce(`설명 ${cur.drafts.indexOf(dr)+1}의 AI 피드백이 도착했어요. ‘내 최신 설명’에서 볼 수 있어요.`)}
  catch(e){if(inflight.get(key)!==ctl)return;const [cur,dr]=find();if(dr&&canWrite()){dr.feedbackError=String(e.message||e).slice(0,300);persist();if(e?.name!=='AbortError')announce(`설명 ${cur.drafts.indexOf(dr)+1}의 AI 피드백을 받지 못했어요. 설명은 저장됐어요.`)}afterAiError(e)}

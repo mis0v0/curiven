@@ -92,6 +92,22 @@ test('feedback failure: stated on the latest explanation with a retry; the expla
  assert.deepEqual(errors.filter(e=>!/502/.test(e)),[]);await ctx.close();
 });
 
+test('stored feedback this page cannot read: a new review is stored, and the unreadable original is kept aside in the first-copy slot',async()=>{
+ // Synthetic: a saved feedback value that fails validation (e.g. damaged, or written in a form this version cannot read).
+ const BAD={schema:2,summary:'',unknownPart:{kept:'원래 저장된 값'}};
+ const {ctx,page,calls,errors}=await open([rec([{text:E3,at:3000,feedback:BAD}],{feedback:BAD,feedbackFor:3000})],{ai:()=>FB3});
+ assert.match(await page.textContent('.current-expl .feedback-missing'),/형식이 올바르지 않아 표시하지 않았어요/);
+ assert.equal(await page.textContent('#retryFeedback'),'AI 검토 다시 요청');
+ await page.click('#retryFeedback');await page.waitForSelector('.current-expl .feedback');
+ const d=(await stored(page)).lessons[0].drafts[0];
+ assert.equal(d.text,E3);assert.equal(d.feedback.summary,FB3.summary,'the new review is the explanation\'s feedback');
+ assert.deepEqual(d.feedbackUnreadable,BAD,'the value it replaced is kept exactly as it was stored');
+ assert.equal(calls.length,1);assert.deepEqual(errors,[]);
+ // Once readable feedback is stored, the request button is gone. No second request is run here, so this does not show
+ // what a second replacement would do (the slot keeps only the first unreadable value).
+ assert.equal(await page.locator('#retryFeedback').count(),0);await ctx.close();
+});
+
 test('latest explanation without feedback: said so plainly; an older explanation\'s feedback is folded away, never shown as the latest',async()=>{
  const {ctx,page,calls,errors}=await open([rec(three(false))],{ai:()=>FB3});
  assert.equal(await page.textContent('#currentTitle'),'내 최신 설명 · 설명 3');
