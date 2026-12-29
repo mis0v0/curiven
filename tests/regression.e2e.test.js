@@ -178,7 +178,13 @@ test('D3: unsent explanation survives navigation, re-render and reload, and is n
  await p.fill('#draft','즉시 새로고침 전 마지막 글자');await p.reload();await p.waitForSelector('#draft');   // pagehide flush, no debounce wait
  assert.equal(await p.inputValue('#draft'),'즉시 새로고침 전 마지막 글자');
  let l=(await stored(p)).lessons[0];assert.equal(l.drafts.length,0);assert.equal(l.complete,false);
- await p.click('text=학습 마무리하기 →');assert.match(t.dialogs.at(-1),/먼저 자신의 설명/);
+ // B3: a saved explanation is optional, so the learner can finish; the unsent text stays unsent and is not counted.
+ await p.click('text=학습 마무리하기 →');await p.waitForSelector('text=오늘의 발견을 돌아봐요');
+ assert.ok(!t.dialogs.some(x=>/먼저 자신의 설명/.test(x)),'no message asking for an explanation first');
+ l=(await stored(p)).lessons[0];assert.equal(l.complete,true);assert.equal(l.drafts.length,0,'unsent text is still not counted as submitted');
+ assert.equal(l.draftInProgress?.text,'즉시 새로고침 전 마지막 글자','unsent text is kept');
+ if(await p.evaluate(()=>!document.getElementById('atlasOverlay').hidden))await p.click('#atlasClose');
+ await p.click('text=내 설명 다시 보기');await p.waitForSelector('#draft');assert.equal(await p.inputValue('#draft'),'즉시 새로고침 전 마지막 글자');
  await p.fill('#draft','세션 ID를 쿠키로 보내면 서버가 저장소에서 찾아요.');await p.click('text=설명 저장하고 피드백 받기');await p.waitForSelector('text=핵심을 짚었어요');
  l=(await stored(p)).lessons[0];assert.equal(l.drafts.length,1);assert.equal(l.draftInProgress,undefined);
  assert.deepEqual(t.errors,[]);await t.ctx.close();
