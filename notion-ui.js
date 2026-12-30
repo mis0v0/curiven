@@ -7,7 +7,12 @@ const notionSaves=new Map(); // explorationId -> {state:'saving'|'saved'|'error'
 async function notionRefresh(){try{const r=await fetch('/api/notion/status');const j=await r.json();if(j.ok)notionState={loaded:true,...j}}catch{notionState={...notionState,loaded:false}}
  if(settingsIsOpen()&&settingsTab==='notion')renderSettings();refreshNotionBlock()}
 /** The page: the concept note first (the learner's AI note, or the basic note), the learning history in a toggle. */
-function notionMarkdown(l){return {explorationId:l.id,title:window.CuriConcept.noteFor(l).title||l.lesson?.title||l.topic,markdown:window.CuriConcept.exportNotion(l)}}
+function noteTitle(l){return window.CuriConcept.noteFor(l).title||l.lesson?.title||l.topic}
+function notionMarkdown(l){return {explorationId:l.id,title:noteTitle(l),markdown:window.CuriConcept.exportNotion(l)}}
+/** N1: the page title the server would store for this note now – its rule (notion_link.py save(): Python's \s runs → one
+    space, trimmed, the first 200 code points, or the default title). The content key does not cover the title. */
+const PY_SPACE=/[\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/g;
+function pageTitle(l){const t=Array.from(String(noteTitle(l)||'').replace(PY_SPACE,' ').replace(/^ | $/g,'')).slice(0,200).join('');return t||'CURIVEN 학습 노트'}
 function notionTime(iso){const d=new Date(iso);return Number.isFinite(d.getTime())?`${d.toLocaleDateString('ko-KR')} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`:''}
 
 /* ---------- settings tab ---------- */
@@ -82,7 +87,7 @@ function ensureEntry(l){if(!notionState.connected||notionSaves.has(l.id)||entryA
 function lookupEntry(l,replace=false){const ask={};entryAsked.set(l.id,ask);const current=()=>entryAsked.get(l.id)===ask;
  const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),ENTRY_TIMEOUT);
  post('/api/notion/entry',{explorationId:l.id},ctl.signal).then(j=>{if(!current())return;entryUnknown.delete(l.id);ledgerBasis.set(l.id,typeof j.basis==='string'?j.basis:null);
-  if(j.saved&&(replace||!notionSaves.has(l.id)))notionSaves.set(l.id,j.saved.unconfirmed?{state:'unconfirmed',error:UNCONFIRMED_TEXT}:{...j.saved,state:j.saved.archived?'archived':'saved'});
+  if(j.saved&&(replace||!notionSaves.has(l.id)))notionSaves.set(l.id,j.saved.unconfirmed?{state:'unconfirmed',error:UNCONFIRMED_TEXT}:{...j.saved,title:j.title,state:j.saved.archived?'archived':'saved'});
   else if(!j.saved&&replace)notionSaves.delete(l.id);
   refreshNotionBlock()})
  .catch(()=>{if(!current())return;entryAsked.delete(l.id);ledgerBasis.delete(l.id);if(replace)notionSaves.delete(l.id);entryUnknown.set(l.id,'failed');drawEntryBox(l)})
@@ -113,11 +118,17 @@ async function inAnotherZone(l,stored){const md=off=>window.CuriNotes.inZone(off
   if(await sha256(md(off))!==stored)continue;if(off(0)!==here)return 'same';alike=true}
  return alike?'unknown':'changed'}
 const zoneCompared=new Map(); // current key + stored key -> result of inAnotherZone (once per content)
-/** 'same' | 'changed' | 'unknown': the current note against the content key stored with the last save. 'unknown' when the save
+/** 'same' | 'changed' | 'unknown' | 'untitled': the current note against the content key and title stored with the last save.
+    'untitled': the text is the same but the stored title cannot be read, so it cannot be told. 'unknown' when the save
     has no content key (saved before keys existed) or the key cannot be computed — never guessed as up to date. Reads nothing. */
 async function noteFreshness(l,sv){if(!sv?.contentKey)return 'unknown';
- try{const now=structuredClone(l),k=await noteKey(now);if(!k)return 'unknown';if(k===sv.contentKey)return 'same';
-  const id=k+' '+sv.contentKey;if(!zoneCompared.has(id))zoneCompared.set(id,inAnotherZone(now,sv.contentKey));return await zoneCompared.get(id)}catch{return 'unknown'}}
+ try{const now=structuredClone(l),k=await noteKey(now);if(!k)return 'unknown';
+  // N1: the page title is part of "current". A stored title that cannot be read (missing, not text, empty) is never taken as
+  // the same title: then the text alone may still say "older", but never "no change" ('untitled' = cannot tell).
+  const titled=typeof sv.title==='string'&&sv.title!=='';if(titled&&pageTitle(now)!==sv.title)return 'changed';
+  let f;if(k===sv.contentKey)f='same';
+  else{const id=k+' '+sv.contentKey;if(!zoneCompared.has(id))zoneCompared.set(id,inAnotherZone(now,sv.contentKey));f=await zoneCompared.get(id)}
+  return f==='same'&&!titled?'untitled':f}catch{return 'unknown'}}
 const freshSeq=new Map(); // explorationId -> number of the latest comparison started for its status line
 /** Compares and writes the result into the saved-state line. Only the latest comparison is written; a result equal to the one
     shown changes nothing (the line is a live region). */
@@ -126,6 +137,7 @@ function showFreshness(box,line,l,sv){const n=(freshSeq.get(l.id)||0)+1;freshSeq
   line.className='notion-line';delete line.dataset.fresh;
   if(f==='same')line.textContent=`Notion에 저장됨 · ${when} · 저장한 뒤 CURIVEN에서 바뀐 내용 없음`;
   else if(f==='changed'){line.className='notion-line msg';line.dataset.fresh='stale';line.textContent=`Notion 페이지는 그 전 상태예요. ${when}에 저장한 뒤 CURIVEN에서 바뀐 내용이 있어요.`}
+  else if(f==='untitled')line.textContent=`Notion에 저장됨 · ${when} · 저장한 제목을 확인할 수 없어 지금 노트와 같은지 확인할 수 없어요`;
   else line.textContent=`Notion에 저장됨 · ${when} · 지금 노트와 같은지 확인할 수 없어요`})}
 /** R1: called after the learning record was stored (app.js persist). The note may have changed without a redraw (e.g. AI
     feedback arriving on the completion screen), so the saved-state line and an open new-page dialog compare again. */
@@ -227,7 +239,7 @@ async function checkRemote(l){const t={state:'checking'},sv=notionSaves.get(l.id
  const stale=()=>noteChecks.get(l.id)!==t||notionSaves.get(l.id)!==sv;   // another dialog, check or save since: drop the answer
  try{const j=await post('/api/notion/check',{explorationId:l.id});if(stale())return;noteChecks.set(l.id,{state:'done',remote:j.remote})}
  catch(e){if(stale())return;const prev=notionSaves.get(l.id);
-  if(e.code==='archived'||e.code==='unavailable'){noteChecks.delete(l.id);notionSaves.set(l.id,e.code==='archived'?{state:'archived',url:prev?.url,savedAt:prev?.savedAt,contentKey:prev?.contentKey}:{state:'unavailable',error:e.message,url:prev?.url});document.getElementById('noteDialog')?.close();
+  if(e.code==='archived'||e.code==='unavailable'){noteChecks.delete(l.id);notionSaves.set(l.id,e.code==='archived'?{state:'archived',url:prev?.url,savedAt:prev?.savedAt,contentKey:prev?.contentKey,title:prev?.title}:{state:'unavailable',error:e.message,url:prev?.url});document.getElementById('noteDialog')?.close();
    if(e.code==='archived'){ledgerBasis.delete(l.id);lookupEntry(l,true)}}   // the server marked the record archived: its basis changed
   else noteChecks.set(l.id,{state:'error',error:e instanceof TypeError&&!e.status?'CURIVEN 서버와 연결이 끊겼어요.':e.message})}
  refreshNotionBlock()}
@@ -260,16 +272,16 @@ async function saveToNotion(l,mode='update',{basis}={}){if(!canWrite()||sending.
  finally{sending.delete(l.id)}
  refreshNotionBlock()}
 async function sendSave(l,mode,body,prev){
- try{const j=await post('/api/notion/save',body);notionSaves.set(l.id,{state:'saved',url:j.url,savedAt:j.savedAt,contentKey:j.contentKey});ledgerBasis.set(l.id,typeof j.basis==='string'?j.basis:null)}
+ try{const j=await post('/api/notion/save',body);notionSaves.set(l.id,{state:'saved',url:j.url,savedAt:j.savedAt,contentKey:j.contentKey,title:j.title});ledgerBasis.set(l.id,typeof j.basis==='string'?j.basis:null)}
  catch(e){const net=e instanceof TypeError&&!e.status;
   if(e.code==='update_disabled'||e.code==='changed'){notionSaves.delete(l.id);entryAsked.delete(l.id);ledgerBasis.delete(l.id);entryUnknown.set(l.id,e.code==='changed'?'changed':'exists')}   // the ledger is not what this tab showed: read it again, offer nothing meanwhile
-  else if(e.code==='archived')notionSaves.set(l.id,{state:'archived',url:prev?.url,savedAt:prev?.savedAt,contentKey:prev?.contentKey});
+  else if(e.code==='archived')notionSaves.set(l.id,{state:'archived',url:prev?.url,savedAt:prev?.savedAt,contentKey:prev?.contentKey,title:prev?.title});
   else if(e.code==='unavailable')notionSaves.set(l.id,{state:'unavailable',error:e.message,url:prev?.url});
   else if(e.code==='unconfirmed'){notionSaves.set(l.id,{state:'unconfirmed',error:e.message});lookupEntry(l,true)}   // its basis is the server's new record
   else notionSaves.set(l.id,{state:'error',mode,error:net?'CURIVEN 서버와 연결이 끊겼어요.':e.message,url:prev?.url})}}
 /** After the learner restored the page (or its access) in Notion: link it again (the server only reads Notion here). */
 async function reconnectNotion(l){const prev=notionSaves.get(l.id);notionSaves.set(l.id,{...prev,state:'saving'});refreshNotionBlock();
- try{const j=await post('/api/notion/reconnect',{explorationId:l.id});notionSaves.set(l.id,{...j.saved,state:'saved'});ledgerBasis.set(l.id,typeof j.basis==='string'?j.basis:null)}
+ try{const j=await post('/api/notion/reconnect',{explorationId:l.id});notionSaves.set(l.id,{...j.saved,title:j.title,state:'saved'});ledgerBasis.set(l.id,typeof j.basis==='string'?j.basis:null)}
  catch(e){notionSaves.set(l.id,{...prev,state:e.code==='unavailable'?'unavailable':prev?.state==='archived'||e.code==='archived'?'archived':'error',error:e.message})}
  refreshNotionBlock()}
 /** Called once when an exploration is completed: auto-save only if the learner turned it on. It sends the default mode,

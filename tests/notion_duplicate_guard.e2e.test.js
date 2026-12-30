@@ -160,8 +160,8 @@ test('R1-a feedback arriving on the completion screen: "no change" becomes "olde
  assert.equal(w.saves.length,1,'no save was added');assert.equal(w.posts(),1);assert.deepEqual(w.notionWrites(),[]);await ctx.close()}finally{await w.close()}});
 
 test('R1-b late feedback of A while B is shown leaves B\'s line alone; back on A it says "older"',T,async()=>{const w=await world();try{await w.seed([rec('B')]);const g=gate();
- // B: saved with its real key (same); A: finished with feedback still on its way.
- const pre=await w.open([rec('B')]);await pre.page.evaluate(async()=>{await post('/api/notion/save',{explorationId:'B',title:'B',markdown:'B',mode:'new',confirm:true,contentKey:await noteKey(data.lessons[0])})});await pre.ctx.close();w.reset();
+ // B: saved with its real key and title (same); A: finished with feedback still on its way.
+ const pre=await w.open([rec('B')]);await pre.page.evaluate(async()=>{const l=data.lessons[0];await post('/api/notion/save',{explorationId:'B',title:CuriConcept.noteFor(l).title||l.lesson?.title||l.topic,markdown:'B',mode:'new',confirm:true,contentKey:await noteKey(l)})});await pre.ctx.close();w.reset();
  const {page,ctx}=await finishWithLateFeedback(w,g,{lessons:[rec('A',{stage:4,maxStage:4,complete:false}),rec('B')]});
  await page.evaluate(()=>{data.active='B';persist();render()});await closeAtlas(page);await lineIs(page,SAME);const n=await page.evaluate(()=>__lines.length);
  g.open();await until(()=>page.evaluate(()=>!!data.lessons.find(x=>x.id==='A').drafts[0].feedback),'feedback stored');await sleep(800);

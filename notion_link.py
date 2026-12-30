@@ -497,7 +497,9 @@ class NotionLink:
         """entry() and its basis from ONE read of the ledger (for the completion screen)."""
         if not EXPLORATION_RE.match(str(eid or '')): raise NotionError(400, '탐험 ID가 올바르지 않아요.')
         m = self.mapping().get(eid)
-        return {'saved': self._entry_of(m), 'basis': self.basis(m)}
+        out = {'saved': self._entry_of(m), 'basis': self.basis(m)}
+        if out['saved'] and not out['saved'].get('unconfirmed') and isinstance(m.get('title'), str): out['title'] = m['title']
+        return out   # title: what the saved page was made with (N1: the browser compares it with the note's title now)
 
     @staticmethod
     def _mapped_ids(ledger):
@@ -586,7 +588,7 @@ class NotionLink:
                     cur.update({'baseline': 'verified', 'remoteHash': fingerprint(md)} if verified else {'baseline': 'unverified'})
             try: self._mutate(self.LEDGER, change)
             except NotionError: pass                                         # the page id is already durable
-        return {'url': rec['url'], 'savedAt': now, 'action': action, 'contentKey': content_key, 'basis': self.basis(rec)}
+        return {'url': rec['url'], 'savedAt': now, 'action': action, 'contentKey': content_key, 'basis': self.basis(rec), 'title': title}
 
     # A saved page that is no longer usable is never replaced behind the learner's back (2026-11-24):
     #   - confirmed in Notion's trash (the page read succeeds and says in_trash/archived) → the mapping is kept and
