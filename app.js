@@ -24,11 +24,17 @@ function canWrite(){return access==='writer'&&hasLock&&!!releaseGate}
    browser (a Notion save), holdsLock() asks the lock manager itself whether THIS tab still holds LOCK. The tab's client id is
    learned from a lock only this tab holds. Fails closed: ownership that cannot be confirmed is never assumed.
    writerCheck(): 'ok' | 'lost' (the lock manager says this tab does not hold LOCK, or canWrite() is false) |
-   'unsupported' (this browser cannot tell which tab holds it: no query(), or no client ids) | 'error' (query() failed). */
+   'unsupported' (this browser cannot tell which tab holds it: no query(), or no client ids) | 'error' (query() failed, or
+   gave no answer within LOCK_QUERY_TIMEOUT: then the save is not sent and the learner may press again, which asks anew). */
 const TAB_LOCK='curiven-tab:'+Date.now().toString(36)+Math.random().toString(36).slice(2);let tabClient=null;
 if(navigator.locks)navigator.locks.request(TAB_LOCK,()=>new Promise(()=>{})).catch(()=>{});
+const LOCK_QUERY_TIMEOUT=3000;   // ms; the lock manager answers locally, normally at once. Waiting longer never counts as confirmed.
+/** query()'s answer, or a failure once LOCK_QUERY_TIMEOUT passed without one. A query cannot be cancelled: its late answer or
+    failure settles a promise already settled, so it reaches no later check, and its failure is handled (not unhandled). */
+function lockQuery(){return new Promise((ok,bad)=>{const t=setTimeout(()=>bad(Error('lock query timed out')),LOCK_QUERY_TIMEOUT);
+ Promise.resolve().then(()=>navigator.locks.query()).then(ok,bad).finally(()=>clearTimeout(t))})}
 async function writerCheck(){if(!canWrite())return 'lost';if(typeof navigator.locks?.query!=='function')return 'unsupported';
- let held;try{held=(await navigator.locks.query())?.held}catch{return 'error'}if(!Array.isArray(held))return 'error';
+ let held;try{held=(await lockQuery())?.held}catch{return 'error'}if(!Array.isArray(held))return 'error';
  const h=held.find(x=>x?.name===LOCK);if(!h)return 'lost';
  tabClient??=held.find(x=>x?.name===TAB_LOCK)?.clientId??null;if(!tabClient||!h.clientId)return 'unsupported';
  return h.clientId===tabClient&&canWrite()?'ok':'lost'}
