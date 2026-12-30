@@ -56,51 +56,141 @@ function notionTab(c){c.id='notionSettings';const s=notionState;
      failed                                → the reason + "다시 시도" (same kind of save; a new page asks again)
    The archive download (journey.js) is in every state. "Saved" comes only from the server's mapping or a confirmed save;
    a failure never shows a link. */
-const entryAsked=new Set();
+const entryAsked=new Map(); // explorationId -> the lookup in progress or answered (an answer to an older one is dropped)
+/* Saved state not known, so neither "saved" nor "not saved" is shown and no save is offered (display only). Kept until a
+   lookup succeeds: 'failed' – CURIVEN's ledger could not be read; 'exists' – a save was refused because a page exists. */
+const entryUnknown=new Map();
+/* X1: the basis (server: NotionLink.basis) of the ledger state this tab last read for an exploration – from a lookup or this
+   tab's own save. Absent = not known (lookup pending or failed): then no save is offered. A save the learner confirms
+   carries the basis of the state they saw; the server refuses it ('changed') if the ledger says something else by then.
+   null = the answer had no basis (an older server): the server's other rules alone apply. */
+const ledgerBasis=new Map();
+/* F3: why the last save of an exploration was not sent although this tab took itself for the writer (app.js writerCheck):
+   'unsupported' – this browser cannot confirm which tab holds the write lock; 'error' – asking the lock manager failed;
+   'lost' – the lock manager says another tab holds it (the tab turns read-only next). Shown while this tab writes;
+   cleared by the next save. */
+const saveBlock=new Map();
+const SAVE_BLOCK_TEXT={unsupported:'이 브라우저에서는 이 탭이 학습 기록을 쓰는 탭인지 확인할 수 없어서 Notion에 저장하지 않았어요. 학습 기록은 이 기기에 그대로 있어요. 노트는 파일로 받을 수 있어요.',
+ error:'이 탭의 저장 권한을 확인하지 못해서 Notion에 저장하지 않았어요. 학습 기록은 그대로예요. 잠시 뒤 다시 시도해 주세요.',
+ lost:'이 탭이 학습 기록을 쓰는 탭이 아니어서 Notion에 저장하지 않았어요. 학습 기록은 그대로예요. 쓰기 중인 탭에서 저장해 주세요.'};
+const ENTRY_TIMEOUT=8000;   // ms; a lookup that takes longer counts as failed (retry offered), never an endless wait
 const UNCONFIRMED_TEXT='Notion에 페이지가 만들어졌는지 확인하지 못했어요. 만들어졌을 수 있어서 다시 만들지 않았어요. 저장 위치를 Notion에서 확인한 뒤, 필요하면 ‘새 페이지로 저장’을 고를 수 있어요.';
 function notionBlock(c,l){const box=E('div','note-actions');box.id='notionSave';box.dataset.lesson=l.id;box.setAttribute('role','group');box.setAttribute('aria-label','학습 노트');c.append(box);refreshNotionBlock()}
 /** The saved state is looked up once Notion's status is known (it loads after the first render). */
-function ensureEntry(l){if(!notionState.connected||notionSaves.has(l.id)||entryAsked.has(l.id))return;entryAsked.add(l.id);
- post('/api/notion/entry',{explorationId:l.id}).then(j=>{if(j.saved&&!notionSaves.has(l.id)){notionSaves.set(l.id,j.saved.unconfirmed?{state:'unconfirmed',error:UNCONFIRMED_TEXT}:{...j.saved,state:j.saved.archived?'archived':'saved'});refreshNotionBlock()}}).catch(()=>{entryAsked.delete(l.id)})}
+function ensureEntry(l){if(!notionState.connected||notionSaves.has(l.id)||entryAsked.has(l.id))return;lookupEntry(l)}
+/** Reads CURIVEN's ledger (never Notion). replace: the answer also replaces a state this tab set itself (after a save error). */
+function lookupEntry(l,replace=false){const ask={};entryAsked.set(l.id,ask);const current=()=>entryAsked.get(l.id)===ask;
+ const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),ENTRY_TIMEOUT);
+ post('/api/notion/entry',{explorationId:l.id},ctl.signal).then(j=>{if(!current())return;entryUnknown.delete(l.id);ledgerBasis.set(l.id,typeof j.basis==='string'?j.basis:null);
+  if(j.saved&&(replace||!notionSaves.has(l.id)))notionSaves.set(l.id,j.saved.unconfirmed?{state:'unconfirmed',error:UNCONFIRMED_TEXT}:{...j.saved,state:j.saved.archived?'archived':'saved'});
+  else if(!j.saved&&replace)notionSaves.delete(l.id);
+  refreshNotionBlock()})
+ .catch(()=>{if(!current())return;entryAsked.delete(l.id);ledgerBasis.delete(l.id);if(replace)notionSaves.delete(l.id);entryUnknown.set(l.id,'failed');drawEntryBox(l)})
+ .finally(()=>clearTimeout(timer))}
+/** Redraw only this exploration's block and open dialog (no new entry request: a failed one is retried on the next refresh or on request). */
+function drawEntryBox(l){const box=document.getElementById('notionSave');if(box&&box.dataset.lesson===l.id)drawNotionBlock(box,l);
+ const d=document.getElementById('noteDialog');if(d?.open&&d.dataset.lesson===l.id)drawNoteDialog(d,l)}
 function refreshNotionBlock(){const box=document.getElementById('notionSave');if(box){const l=data.lessons.find(x=>x.id===box.dataset.lesson);if(l){ensureEntry(l);drawNotionBlock(box,l)}}
  const d=document.getElementById('noteDialog');if(d?.open){const l=data.lessons.find(x=>x.id===d.dataset.lesson);if(l)drawNoteDialog(d,l)}}
 /** A stable key of the note's content (the save time line excluded), to tell whether the note changed since a save. */
-async function noteKey(l){try{const md=window.CuriConcept.exportNotion(l,{now:0}),h=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(md));return [...new Uint8Array(h)].map(b=>b.toString(16).padStart(2,'0')).join('')}catch{return null}}
-/** true: the note is the same as at the last save; false: it changed (or the page predates content keys); null: unknown. */
-async function noteUnchanged(l,sv){if(!sv?.contentKey)return false;const k=await noteKey(l);return k?k===sv.contentKey:null}
+async function sha256(md){const h=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(md));return [...new Uint8Array(h)].map(b=>b.toString(16).padStart(2,'0')).join('')}
+async function noteKey(l){try{return await sha256(window.CuriConcept.exportNotion(l,{now:0}))}catch{return null}}
+/** F2: the page text and the text its content key is made from, rendered together in one synchronous step (nothing can
+    change the note in between). What is sent is this one moment of the note, with its own key – never a key of one state
+    with the text of another. A later change of the note shows as "그 전 상태" against this key. */
+function noteSnapshot(l){const note=notionMarkdown(l);let keySource=null;try{keySource=window.CuriConcept.exportNotion(l,{now:0})}catch{}return {note,keySource}}
+/** tz → (ms → its UTC offset in ms). Read once per minute, the note's precision. */
+function zoneOffset(tz){const f=new Intl.DateTimeFormat('en-US',{timeZone:tz,hourCycle:'h23',year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'numeric',second:'numeric'}),seen=new Map();
+ return ms=>{const q=Math.floor(ms/60000)*60000;if(!seen.has(q)){const p={};for(const x of f.formatToParts(q))p[x.type]=+x.value;seen.set(q,Date.UTC(p.year,p.month-1,p.day,p.hour,p.minute,p.second)-q)}return seen.get(q)}}
+/** The content key covers times as this device's clock shows them, and does not say which zone that was. So when it differs,
+    the same instants are written on every other zone's clock: a match means only the zone differs. The key's definition and
+    the ledger stay as they are. A zone with this device's 1970 offset (the key's fixed time line) cannot be told from all
+    times having really moved by its difference: 'unknown', never 'same'. */
+async function inAnotherZone(l,stored){const md=off=>window.CuriNotes.inZone(off,()=>window.CuriConcept.exportNotion(l,{now:0})),times=new Set(),tried=new Set();
+ md(ms=>{times.add(ms);return 0});const here=-new Date(0).getTimezoneOffset()*60000;let alike=false,since=performance.now();
+ for(const tz of ['UTC',...Intl.supportedValuesOf('timeZone')]){const off=zoneOffset(tz),clock=[...times].map(off).join();if(performance.now()-since>12){await new Promise(r=>setTimeout(r));since=performance.now()}   // keep the page responsive
+  if(tried.has(clock))continue;tried.add(clock);
+  if(await sha256(md(off))!==stored)continue;if(off(0)!==here)return 'same';alike=true}
+ return alike?'unknown':'changed'}
+const zoneCompared=new Map(); // current key + stored key -> result of inAnotherZone (once per content)
+/** 'same' | 'changed' | 'unknown': the current note against the content key stored with the last save. 'unknown' when the save
+    has no content key (saved before keys existed) or the key cannot be computed — never guessed as up to date. Reads nothing. */
+async function noteFreshness(l,sv){if(!sv?.contentKey)return 'unknown';
+ try{const now=structuredClone(l),k=await noteKey(now);if(!k)return 'unknown';if(k===sv.contentKey)return 'same';
+  const id=k+' '+sv.contentKey;if(!zoneCompared.has(id))zoneCompared.set(id,inAnotherZone(now,sv.contentKey));return await zoneCompared.get(id)}catch{return 'unknown'}}
+const freshSeq=new Map(); // explorationId -> number of the latest comparison started for its status line
+/** Compares and writes the result into the saved-state line. Only the latest comparison is written; a result equal to the one
+    shown changes nothing (the line is a live region). */
+function showFreshness(box,line,l,sv){const n=(freshSeq.get(l.id)||0)+1;freshSeq.set(l.id,n);const when=notionTime(sv.savedAt);
+ noteFreshness(l,sv).then(f=>{if(freshSeq.get(l.id)!==n||notionSaves.get(l.id)!==sv||!box.isConnected||!line.isConnected||box.dataset.lesson!==l.id||line.freshness===f)return;line.freshness=f;
+  line.className='notion-line';delete line.dataset.fresh;
+  if(f==='same')line.textContent=`Notion에 저장됨 · ${when} · 저장한 뒤 CURIVEN에서 바뀐 내용 없음`;
+  else if(f==='changed'){line.className='notion-line msg';line.dataset.fresh='stale';line.textContent=`Notion 페이지는 그 전 상태예요. ${when}에 저장한 뒤 CURIVEN에서 바뀐 내용이 있어요.`}
+  else line.textContent=`Notion에 저장됨 · ${when} · 지금 노트와 같은지 확인할 수 없어요`})}
+/** R1: called after the learning record was stored (app.js persist). The note may have changed without a redraw (e.g. AI
+    feedback arriving on the completion screen), so the saved-state line and an open new-page dialog compare again. */
+let freshQueued=false;
+function notionNoteChanged(){if(freshQueued)return;freshQueued=true;setTimeout(()=>{freshQueued=false;
+ const box=document.getElementById('notionSave'),line=document.getElementById('notionLine'),l=box&&data.lessons.find(x=>x.id===box.dataset.lesson),sv=l&&notionSaves.get(l.id);
+ if(l&&line&&notionState.connected&&sv?.state==='saved')showFreshness(box,line,l,sv);
+ const d=document.getElementById('noteDialog'),dl=d?.open&&data.lessons.find(x=>x.id===d.dataset.lesson),same=document.getElementById('noteUnchanged');
+ if(dl&&same&&d.intent?.kind==='new')noteFreshness(dl,notionSaves.get(dl.id)).then(f=>{if(same.isConnected&&f!=='same')same.hidden=true})})}
 function linkButton(text,url,id){const a=E('a','btn',text);a.href=url;a.target='_blank';a.rel='noopener noreferrer';if(id)a.id=id;return a}
 const NEW_PAGE_CONFIRM='Notion에 새 페이지를 만들까요? 원래 페이지는 그대로 둬요.';
-function drawNotionBlock(box,l){box.replaceChildren();const s=notionState,sv=notionSaves.get(l.id),writable=canWrite();
+function drawNotionBlock(box,l){box.replaceChildren();const s=notionState,sv=notionSaves.get(l.id);
+ // F3: without query() no save can be confirmed, so none is offered; a failed or unconfirming answer only says why (retry stays).
+ const noQuery=typeof navigator.locks?.query!=='function',why=s.connected&&canWrite()?saveBlock.get(l.id)||(noQuery?'unsupported':null):null,writable=canWrite()&&!noQuery;
  const jb=button('학습 과정 기록 다운로드',()=>openJourney(l),'btn secondary');jb.id='journeyDownload';
  const line=E('p','notion-line');line.id='notionLine';line.setAttribute('role','status');const row=E('div','actions');
  const openSave=(label,cls)=>{const b=button(label,()=>openNoteDialog(l),cls);b.id='notionSaveBtn';b.disabled=!writable||!s.loaded;return b};
- const saveNew=(text=NEW_PAGE_CONFIRM)=>{const b=button('새 페이지로 저장',()=>{if(confirm(text))saveToNotion(l,'new')},'btn minor');b.id='notionSaveNew';b.disabled=!writable;return b};
+ const shown=ledgerBasis.get(l.id);   // the ledger state this button is drawn for: the save is for that state only
+ const saveNew=(text=NEW_PAGE_CONFIRM)=>{const b=button('새 페이지로 저장',()=>{if(confirm(text))saveToNotion(l,'new',{basis:shown})},'btn minor');b.id='notionSaveNew';b.disabled=!writable||!ledgerBasis.has(l.id);return b};
  const reconnect=()=>{const r=button('다시 연결',()=>reconnectNotion(l),'btn secondary');r.id='notionReconnect';r.title='Notion에서 페이지를 복원했거나 권한을 다시 줬다면 연결해요(읽기만 해요).';return r};
  const st=s.connected?sv?.state:null;
  if(conceptState.get(l.id)?.state==='working')line.textContent='개념 노트를 만들고 있어요. 대화가 길면 1~3분 걸릴 수 있어요.';
  if(st==='saving'){line.textContent='Notion에 저장하는 중…';row.append(jb)}
- else if(st==='saved'){line.textContent=`Notion에 저장됨 · ${notionTime(sv.savedAt)}`;if(sv.url)row.append(linkButton('Notion에서 보기 ↗',sv.url,'notionOpen'));row.append(openSave('새 페이지로 저장','btn secondary'),jb);
-  noteUnchanged(l,sv).then(u=>{if(u&&notionSaves.get(l.id)===sv&&box.isConnected&&line.isConnected)line.textContent+=' · 저장한 뒤 CURIVEN에서 바뀐 내용 없음'})}
+ else if(st==='saved'){line.textContent='Notion에 저장한 페이지가 있어요. 지금 노트와 같은지 확인하고 있어요…';if(sv.url)row.append(linkButton('Notion에서 보기 ↗',sv.url,'notionOpen'));row.append(openSave('새 페이지로 저장','btn secondary'),jb);
+  // "Saved" is said only once the comparison is done (the line is a live region). The Notion page is never changed by
+  // CURIVEN: when the note changed since the save, the page is named as older.
+  showFreshness(box,line,l,sv)}
  else if(st==='archived'){line.className='notion-line msg';line.textContent=sv.error||'Notion 휴지통에 있는 노트예요.';if(writable)row.append(saveNew(),reconnect());row.append(jb)}
  else if(st==='unavailable'){line.className='notion-line msg';line.textContent=sv.error;if(writable)row.append(reconnect(),saveNew());row.append(jb)}
  else if(st==='unconfirmed'){line.className='notion-line msg';line.textContent=sv.error||UNCONFIRMED_TEXT;if(s.page?.url)row.append(linkButton('저장 위치 열기 ↗',s.page.url,'notionDest'));
   if(writable)row.append(saveNew('지난번 저장이 Notion에 이미 만들어졌을 수 있어요. 새 페이지를 만들면 같은 노트가 두 개가 될 수 있어요. 저장 위치를 확인했나요? 새 페이지를 만들까요?'));row.append(jb)}
  else if(st==='error'){line.className='notion-line msg';line.textContent='Notion에 저장하지 못했어요: '+sv.error+' 학습 기록은 그대로예요.';
   if(sv.mode==='new'){if(writable)row.append(saveNew())}else{const r=button('다시 시도',()=>saveToNotion(l,'update'),'btn secondary');r.id='notionRetry';r.disabled=!writable;row.append(r)}row.append(jb)}
+ else if(s.connected&&entryUnknown.has(l.id)){const asking=entryAsked.has(l.id);line.className='notion-line msg';
+  const why=entryUnknown.get(l.id);
+  line.textContent=why==='exists'?'Notion에 이미 저장한 페이지가 있어요. CURIVEN의 저장 기록을 다시 확인하고 있어요.':why==='changed'?'Notion 저장 기록이 그사이 바뀌어서 새 페이지를 만들지 않았어요. CURIVEN의 저장 기록을 다시 확인하고 있어요.':'CURIVEN의 Notion 저장 기록을 확인하지 못했어요. 이 노트가 Notion에 저장됐는지 지금은 알 수 없어요.';
+  const r=button(asking?'저장 기록 확인하는 중…':'저장 기록 다시 확인',refreshNotionBlock,'btn secondary');r.id='notionEntryRetry';r.disabled=asking;row.append(r,jb)}
+ else if(s.connected&&!ledgerBasis.has(l.id)){   // X1: whether a page exists is not known yet → no save (and no dialog) until it is
+  if(!line.textContent)line.textContent='CURIVEN의 Notion 저장 기록을 확인하고 있어요…';const b=openSave('Notion에 개념 노트 저장','btn');b.disabled=true;row.append(b,jb)}
  else row.append(openSave('Notion에 개념 노트 저장','btn'),jb);
- if(line.textContent)box.append(line);box.append(row)}
+ if(line.textContent)box.append(line);
+ if(why){const p=E('p','notion-line msg',SAVE_BLOCK_TEXT[why]);p.id='notionBlocked';p.setAttribute('role','status');box.append(p)}
+ box.append(row)}
 
 /* ---------- the save dialog (first page, or a new page next to a saved one) ---------- */
+/* X1/R2: what the dialog offers is fixed when it opens – the kind of save, the ledger state (basis) and saved state it was
+   opened for, and for a new page whether the note had changed. A later answer, another save, lost write access or a changed
+   note never turns its button into another kind of save: the button is disabled and the learner is asked to look again. */
+function saveKind(l){const sv=notionSaves.get(l.id);if(!notionState.connected)return 'connect';if(sv)return sv.state==='saved'?'new':'other';
+ return ledgerBasis.has(l.id)&&!entryUnknown.has(l.id)?'first':'unknown'}
+function dialogStale(d,l){const it=d.intent;if(!it||it.lesson!==l.id)return true;if(it.kind==='connect')return false;
+ return !!it.stale||saveKind(l)!==it.kind||ledgerBasis.get(l.id)!==it.basis||notionSaves.get(l.id)!==it.sv}
 function openNoteDialog(l){document.getElementById('noteDialog')?.remove();noteChecks.delete(l.id);
  const d=E('dialog','settings note-dialog');d.id='noteDialog';d.dataset.lesson=l.id;d.setAttribute('aria-labelledby','noteDialogTitle');
+ const kind=saveKind(l),sv=notionSaves.get(l.id);d.intent={lesson:l.id,kind,basis:ledgerBasis.get(l.id),sv,fresh:kind==='new'?noteFreshness(l,sv):null};
  d.addEventListener('close',()=>{noteChecks.delete(l.id);d.remove();document.getElementById('notionSaveBtn')?.focus()});document.body.append(d);drawNoteDialog(d,l);
  if(typeof d.showModal==='function')d.showModal();else d.setAttribute('open','')}
-function drawNoteDialog(d,l){const s=notionState,sv=notionSaves.get(l.id),writable=canWrite(),again=s.connected&&sv?.state==='saved';
+function drawNoteDialog(d,l){const s=notionState,sv=notionSaves.get(l.id),writable=canWrite(),it=d.intent||{kind:saveKind(l)},again=it.kind==='new';
+ if(!writable&&it.kind!=='connect')it.stale='write';   // lost write access once: this dialog never saves again
+ const stale=dialogStale(d,l);
  const keep=d.querySelector('.settings-body')?.scrollTop||0;d.replaceChildren();
  const head=E('div','settings-head'),h=E('h2','',again?'새 Notion 페이지로 저장':'Notion에 개념 노트 저장');h.id='noteDialogTitle';
  const x=button('×',()=>d.close(),'settings-close');x.setAttribute('aria-label','닫기');head.append(h,x);
  const body=E('div','settings-body'),intro=E('p','note-intro');intro.id='noteDialogIntro';
- intro.textContent=!s.connected?(s.available?'Notion에 저장하려면 먼저 Notion을 연결해야 해요. 개념 노트는 지금 만들고 미리 볼 수 있어요.':'이 컴퓨터에서는 Notion에 연결할 수 없어요. 개념 노트는 파일로 받을 수 있어요.')
+ intro.textContent=it.kind==='connect'?(s.available?'Notion에 저장하려면 먼저 Notion을 연결해야 해요. 개념 노트는 지금 만들고 미리 볼 수 있어요.':'이 컴퓨터에서는 Notion에 연결할 수 없어요. 개념 노트는 파일로 받을 수 있어요.')
   :again?'이미 저장한 Notion 페이지는 CURIVEN이 바꾸지 않아요. Notion에서 고친 내용을 지킬 안전한 방법이 아직 없어서 업데이트는 꺼 두었어요. 저장하면 같은 위치에 새 페이지가 하나 더 생기고, 원래 페이지는 그대로 남아요.'
   :'연결한 Notion 페이지 아래에 이 개념 노트가 새 페이지로 저장돼요. 노트 끝에는 접힌 ‘학습 기록’이 함께 들어가요.';
  body.append(intro);conceptArea(body,l);
@@ -109,10 +199,16 @@ function drawNoteDialog(d,l){const s=notionState,sv=notionSaves.get(l.id),writab
  if(again){const rc=E('div','note-remote');body.append(rc);drawRemoteCheck(rc,l,writable)}
  const file=button('Notion 없이 이 노트를 파일로 받기 (.md)',()=>{flushDraft();exportNote(l)},'linkish');file.id='noteFileDownload';const fp=E('p','note-file');fp.append(file);body.append(fp);
  const foot=E('div','settings-foot'),busy=conceptState.get(l.id)?.state==='working'||conceptEditing.has(l.id);
- const go=!s.connected?button('Notion 연결하기',()=>{d.close();openSettings('notion')},'btn'):button(again?'새 페이지로 저장':'Notion에 저장',()=>{d.close();saveToNotion(l,again?'new':'update')},'btn');
- go.id='noteConfirm';go.disabled=!writable||busy||(!s.connected&&!s.available);foot.append(go,button('취소',()=>d.close(),'btn secondary'));
+ const go=it.kind==='connect'?button('Notion 연결하기',()=>{d.close();openSettings('notion')},'btn'):button(again?'새 페이지로 저장':'Notion에 저장',()=>confirmDialogSave(d,l),'btn');
+ const blocked=it.kind!=='connect'&&(stale||it.kind==='unknown'||it.kind==='other');
+ go.id='noteConfirm';go.disabled=!writable||busy||(it.kind==='connect'&&!s.available)||blocked||!!it.sending;
+ if(blocked||(!writable&&it.kind!=='connect')){const w=E('p','note-stale msg');w.id='noteStale';w.setAttribute('role','status');
+  w.textContent=it.stale==='write'||!writable?'이 탭은 이제 읽기 전용이라 여기서는 저장하지 않아요. 쓰기 중인 탭에서 저장 상태를 확인해 주세요.'
+   :it.kind==='unknown'?'CURIVEN의 Notion 저장 기록을 아직 확인하지 못해서 저장할 수 없어요. 창을 닫고 저장 기록을 확인한 뒤 다시 열어 주세요.'
+   :'이 창을 연 뒤 Notion 저장 상태나 노트가 바뀌었어요. 이 창에서는 저장하지 않아요. 창을 닫고 지금 상태를 확인한 뒤 다시 열어 주세요.';foot.append(w)}
+ foot.append(go,button('취소',()=>d.close(),'btn secondary'));
  d.append(head,body,foot);body.scrollTop=keep;
- if(again&&!busy)noteUnchanged(l,sv).then(u=>{if(!u||!d.isConnected||!same.isConnected)return;same.hidden=false;same.textContent='마지막으로 저장한 뒤 CURIVEN의 노트는 바뀌지 않았어요. 새 페이지로 저장하면 같은 내용의 페이지가 하나 더 생겨요.'})}
+ if(again&&!busy)noteFreshness(l,sv).then(f=>{if(f!=='same'||!d.isConnected||!same.isConnected)return;same.hidden=false;same.textContent='마지막으로 저장한 뒤 CURIVEN의 노트는 바뀌지 않았어요. 새 페이지로 저장하면 같은 내용의 페이지가 하나 더 생겨요.'})}
 /* A read-only look at the saved page, asked for explicitly (opening the dialog requests nothing). Informational only:
    nothing is offered that writes to that page. An answer that arrives after the dialog, the check or the saved state
    changed is dropped. Archived / unavailable answers move to the completion screen's states. */
@@ -131,23 +227,49 @@ async function checkRemote(l){const t={state:'checking'},sv=notionSaves.get(l.id
  const stale=()=>noteChecks.get(l.id)!==t||notionSaves.get(l.id)!==sv;   // another dialog, check or save since: drop the answer
  try{const j=await post('/api/notion/check',{explorationId:l.id});if(stale())return;noteChecks.set(l.id,{state:'done',remote:j.remote})}
  catch(e){if(stale())return;const prev=notionSaves.get(l.id);
-  if(e.code==='archived'||e.code==='unavailable'){noteChecks.delete(l.id);notionSaves.set(l.id,e.code==='archived'?{state:'archived',url:prev?.url,savedAt:prev?.savedAt,contentKey:prev?.contentKey}:{state:'unavailable',error:e.message,url:prev?.url});document.getElementById('noteDialog')?.close()}
+  if(e.code==='archived'||e.code==='unavailable'){noteChecks.delete(l.id);notionSaves.set(l.id,e.code==='archived'?{state:'archived',url:prev?.url,savedAt:prev?.savedAt,contentKey:prev?.contentKey}:{state:'unavailable',error:e.message,url:prev?.url});document.getElementById('noteDialog')?.close();
+   if(e.code==='archived'){ledgerBasis.delete(l.id);lookupEntry(l,true)}}   // the server marked the record archived: its basis changed
   else noteChecks.set(l.id,{state:'error',error:e instanceof TypeError&&!e.status?'CURIVEN 서버와 연결이 끊겼어요.':e.message})}
  refreshNotionBlock()}
-async function saveToNotion(l,mode='update'){if(notionSaves.get(l.id)?.state==='saving')return;flushDraft();const prev=notionSaves.get(l.id);
- const body={...notionMarkdown(l),mode,contentKey:await noteKey(l),...(mode==='new'?{confirm:true}:{})};
- notionSaves.set(l.id,{...prev,state:'saving'});refreshNotionBlock();
- try{const j=await post('/api/notion/save',body);notionSaves.set(l.id,{state:'saved',url:j.url,savedAt:j.savedAt,contentKey:j.contentKey})}
+/** The dialog's save button: everything the learner confirmed is checked again at the press (write access, the ledger state,
+    for a new page whether the note changed); any difference saves nothing and asks again. */
+async function confirmDialogSave(d,l){const it=d.intent;if(!it||it.sending)return;
+ if(!canWrite()||dialogStale(d,l)){drawNoteDialog(d,l);return}
+ it.sending=true;drawNoteDialog(d,l);
+ if(it.kind==='new'){let was,now;try{[was,now]=await Promise.all([it.fresh,noteFreshness(l,notionSaves.get(l.id))])}catch{}if(was!==now)it.stale='note'}
+ if(!d.open)return;
+ if(it.stale||!canWrite()||dialogStale(d,l)){it.sending=false;drawNoteDialog(d,l);return}
+ d.close();saveToNotion(l,it.kind==='new'?'new':'update',{basis:it.basis})}
+const sending=new Set(); // explorationIds whose save is being prepared or sent: a second press sends nothing
+/** basis: the ledger state the learner confirmed (dialog, "새 페이지로 저장"); sent as `expect`. A new page needs one.
+    Auto-save and "다시 시도" send none: the server makes only the FIRST page for them. A tab that cannot write sends nothing. */
+async function saveToNotion(l,mode='update',{basis}={}){if(!canWrite()||sending.has(l.id)||notionSaves.get(l.id)?.state==='saving')return;
+ if(mode==='new'&&basis===undefined){refreshNotionBlock();return}
+ sending.add(l.id);saveBlock.delete(l.id);
+ try{flushDraft();const prev=notionSaves.get(l.id),doc=noteSnapshot(l);   // F2: text and key of the same moment
+  const contentKey=doc.keySource==null?null:await sha256(doc.keySource).catch(()=>null);
+  // Again after the await: write access may be gone (asked of the lock manager: a takeover during a confirm box is not
+  // known to canWrite() yet; F3: when ownership cannot be confirmed nothing is sent, and the reason is shown), or an answer
+  // may have changed the state the learner confirmed.
+  const w=await writerCheck();if(w!=='ok'){saveBlock.set(l.id,w);refreshNotionBlock();return}
+  if(basis!==undefined&&ledgerBasis.get(l.id)!==basis){refreshNotionBlock();return}
+  const body={...doc.note,mode,contentKey,...(mode==='new'?{confirm:true}:{}),...(typeof basis==='string'?{expect:basis}:{})};
+  entryAsked.set(l.id,{});   // an answer to a lookup sent before this save is dropped
+  notionSaves.set(l.id,{...prev,state:'saving'});refreshNotionBlock();
+  await sendSave(l,mode,body,prev)}
+ finally{sending.delete(l.id)}
+ refreshNotionBlock()}
+async function sendSave(l,mode,body,prev){
+ try{const j=await post('/api/notion/save',body);notionSaves.set(l.id,{state:'saved',url:j.url,savedAt:j.savedAt,contentKey:j.contentKey});ledgerBasis.set(l.id,typeof j.basis==='string'?j.basis:null)}
  catch(e){const net=e instanceof TypeError&&!e.status;
-  if(e.code==='update_disabled'){notionSaves.delete(l.id);entryAsked.delete(l.id)}   // a page exists (e.g. auto-save, an old tab): show its real state
+  if(e.code==='update_disabled'||e.code==='changed'){notionSaves.delete(l.id);entryAsked.delete(l.id);ledgerBasis.delete(l.id);entryUnknown.set(l.id,e.code==='changed'?'changed':'exists')}   // the ledger is not what this tab showed: read it again, offer nothing meanwhile
   else if(e.code==='archived')notionSaves.set(l.id,{state:'archived',url:prev?.url,savedAt:prev?.savedAt,contentKey:prev?.contentKey});
   else if(e.code==='unavailable')notionSaves.set(l.id,{state:'unavailable',error:e.message,url:prev?.url});
-  else if(e.code==='unconfirmed')notionSaves.set(l.id,{state:'unconfirmed',error:e.message});
-  else notionSaves.set(l.id,{state:'error',mode,error:net?'CURIVEN 서버와 연결이 끊겼어요.':e.message,url:prev?.url})}
- refreshNotionBlock()}
+  else if(e.code==='unconfirmed'){notionSaves.set(l.id,{state:'unconfirmed',error:e.message});lookupEntry(l,true)}   // its basis is the server's new record
+  else notionSaves.set(l.id,{state:'error',mode,error:net?'CURIVEN 서버와 연결이 끊겼어요.':e.message,url:prev?.url})}}
 /** After the learner restored the page (or its access) in Notion: link it again (the server only reads Notion here). */
 async function reconnectNotion(l){const prev=notionSaves.get(l.id);notionSaves.set(l.id,{...prev,state:'saving'});refreshNotionBlock();
- try{const j=await post('/api/notion/reconnect',{explorationId:l.id});notionSaves.set(l.id,{...j.saved,state:'saved'})}
+ try{const j=await post('/api/notion/reconnect',{explorationId:l.id});notionSaves.set(l.id,{...j.saved,state:'saved'});ledgerBasis.set(l.id,typeof j.basis==='string'?j.basis:null)}
  catch(e){notionSaves.set(l.id,{...prev,state:e.code==='unavailable'?'unavailable':prev?.state==='archived'||e.code==='archived'?'archived':'error',error:e.message})}
  refreshNotionBlock()}
 /** Called once when an exploration is completed: auto-save only if the learner turned it on. It sends the default mode,

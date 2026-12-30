@@ -464,11 +464,40 @@ class NotionLink:
     # ---- saving ---------------------------------------------------------------------------------------
     def entry(self, eid):
         if not EXPLORATION_RE.match(str(eid or '')): raise NotionError(400, '탐험 ID가 올바르지 않아요.')
-        m = self.mapping().get(eid)
+        return self._entry_of(self.mapping().get(eid))
+
+    @staticmethod
+    def _entry_of(m):
         if m and m.get('unconfirmed'): return {'unconfirmed': True, 'at': m.get('at')}
         if not (m and m.get('pageId')): return None
         out = {'url': m.get('url'), 'savedAt': m.get('savedAt'), 'contentKey': m.get('contentKey')}
         return {**out, 'archived': True, 'archivedAt': m['archivedAt']} if m.get('archivedAt') else out
+
+    # Kept out of basis(): what CURIVEN later verified about a page it created (baseline/remoteHash). It is written after the
+    # create answered, is not part of the saved state shown, and must not turn the learner's view of that save into an old one.
+    _BASIS_SKIP = frozenset(('baseline', 'remoteHash'))
+
+    @staticmethod
+    def basis(m):
+        """An opaque name of what the ledger says about one exploration: 'none', or a digest of its WHOLE stored record
+        (page id, content key, save time, title, url, archive/restore marks, earlier pages, unresolved creates – all but
+        _BASIS_SKIP), canonical JSON, the page id in canonical form. Computed from the stored record only (nothing new is
+        stored). Any change of that record – another save, a record replaced or restored from an older copy, the same page
+        with another content key or save time – gives another basis; the same record read again (also after the file was
+        replaced by a byte-equal or re-serialized copy) gives the same one: meaning is compared, not the file. The browser
+        shows the learner a state and sends its basis back with the save it confirmed; save() refuses when the ledger no
+        longer says the same (see save())."""
+        if not (m and (m.get('unconfirmed') or m.get('pageId'))): return 'none'
+        rec = {k: v for k, v in m.items() if k not in NotionLink._BASIS_SKIP}
+        if rec.get('pageId'): rec['pageId'] = _canon_id(rec['pageId']) or rec['pageId']
+        what = json.dumps(rec, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+        return hashlib.sha256(what.encode('utf-8')).hexdigest()[:24]
+
+    def lookup(self, eid):
+        """entry() and its basis from ONE read of the ledger (for the completion screen)."""
+        if not EXPLORATION_RE.match(str(eid or '')): raise NotionError(400, '탐험 ID가 올바르지 않아요.')
+        m = self.mapping().get(eid)
+        return {'saved': self._entry_of(m), 'basis': self.basis(m)}
 
     @staticmethod
     def _mapped_ids(ledger):
@@ -557,7 +586,7 @@ class NotionLink:
                     cur.update({'baseline': 'verified', 'remoteHash': fingerprint(md)} if verified else {'baseline': 'unverified'})
             try: self._mutate(self.LEDGER, change)
             except NotionError: pass                                         # the page id is already durable
-        return {'url': rec['url'], 'savedAt': now, 'action': action, 'contentKey': content_key}
+        return {'url': rec['url'], 'savedAt': now, 'action': action, 'contentKey': content_key, 'basis': self.basis(rec)}
 
     # A saved page that is no longer usable is never replaced behind the learner's back (2026-11-24):
     #   - confirmed in Notion's trash (the page read succeeds and says in_trash/archived) → the mapping is kept and
@@ -613,7 +642,7 @@ class NotionLink:
                 cur['url'] = _safe_url(page.get('url')) or cur.get('url') or ''
                 if was: cur['restoredAt'] = _now()
             self._mutate(self.LEDGER, change)
-            return {'saved': self.entry(eid)}
+            return self.lookup(eid)                                           # the record changed: with its new basis
 
     # A read-only look at the saved page, asked for explicitly from the dialog: whether it still matches what CURIVEN
     # verified after creating it. Never writes to Notion; like other reads it marks a page confirmed in the trash.
@@ -636,13 +665,19 @@ class NotionLink:
             if remote in ('changed', 'unknown'): out.update(markdown=md[:self.PREVIEW], clipped=len(md) > self.PREVIEW)
             return {'remote': out}
 
-    def save(self, eid, title, markdown, mode='update', content_key=None, confirm=False):
+    CHANGED_MSG = '이 탐험의 Notion 저장 기록이 그사이 바뀌었어요. 새 페이지는 만들지 않았어요. 지금 저장 상태를 확인한 뒤 다시 골라 주세요.'
+
+    def save(self, eid, title, markdown, mode='update', content_key=None, confirm=False, expect=None):
         """Publishes the note as a Notion page. mode 'update' (default; also auto-save) creates the exploration's FIRST page
         and nothing else: with a page already saved it is refused ('update_disabled'), after an unresolved create it is
         refused ('unconfirmed'), both before any request. 'new' makes a separate page; when a page is saved or a create
         is unresolved it needs confirm=True. 'overwrite' is refused. Nothing ever writes into an existing page.
         The decision is taken under the store lock from a fresh, strict read, while the exploration's operation lock is
-        held across processes (see the store contract)."""
+        held across processes (see the store contract).
+        expect (optional): the basis() of the ledger state the learner confirmed this save against. When given and the
+        ledger says something else by the time the decision is taken (another tab, profile or process saved meanwhile, or
+        a late answer showed the learner an old state), the save is refused ('changed') before any request. A confirmation
+        is never carried over to a state the learner did not see. Without it (auto-save, retry) the rules above alone apply."""
         if not EXPLORATION_RE.match(str(eid or '')): raise NotionError(400, '탐험 ID가 올바르지 않아요.')
         if mode not in ('update', 'new', 'overwrite'): raise NotionError(400, '저장 방식이 올바르지 않아요.')
         if mode == 'overwrite': raise NotionError(409, self.OVERWRITE_OFF_MSG, 'overwrite_disabled')
@@ -656,6 +691,7 @@ class NotionLink:
         if not dest or not st['connected']: raise NotionError(409, 'Notion이 연결되지 않았어요. 설정 → Notion에서 연결해 주세요.', 'not_connected')
         with self._op_lock(eid):
             def reserve(m):
+                if expect is not None and self.basis(m.get(eid)) != expect: raise NotionError(409, self.CHANGED_MSG, 'changed')
                 prev = dict(m.get(eid) or {})
                 if mode == 'new':
                     if (prev.get('pageId') or prev.get('unconfirmed')) and confirm is not True: raise NotionError(400, '새 페이지로 저장하려면 확인이 필요해요.', 'confirm_required')

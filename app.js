@@ -20,8 +20,21 @@ let access='pending',hasLock=false,baseRaw=null,waitingTurn=false; // baseRaw: e
 const inflight=new Map(),genError=new Map(); // 'gen:<id>'|'fb:<id>' -> AbortController ; lessonId -> message
 function store(){try{return window.localStorage}catch{return null}}
 function canWrite(){return access==='writer'&&hasLock&&!!releaseGate}
+/* A takeover reaches canWrite() only later, as a task (e.g. after a modal confirm box closes). Before a write that leaves the
+   browser (a Notion save), holdsLock() asks the lock manager itself whether THIS tab still holds LOCK. The tab's client id is
+   learned from a lock only this tab holds. Fails closed: ownership that cannot be confirmed is never assumed.
+   writerCheck(): 'ok' | 'lost' (the lock manager says this tab does not hold LOCK, or canWrite() is false) |
+   'unsupported' (this browser cannot tell which tab holds it: no query(), or no client ids) | 'error' (query() failed). */
+const TAB_LOCK='curiven-tab:'+Date.now().toString(36)+Math.random().toString(36).slice(2);let tabClient=null;
+if(navigator.locks)navigator.locks.request(TAB_LOCK,()=>new Promise(()=>{})).catch(()=>{});
+async function writerCheck(){if(!canWrite())return 'lost';if(typeof navigator.locks?.query!=='function')return 'unsupported';
+ let held;try{held=(await navigator.locks.query())?.held}catch{return 'error'}if(!Array.isArray(held))return 'error';
+ const h=held.find(x=>x?.name===LOCK);if(!h)return 'lost';
+ tabClient??=held.find(x=>x?.name===TAB_LOCK)?.clientId??null;if(!tabClient||!h.clientId)return 'unsupported';
+ return h.clientId===tabClient&&canWrite()?'ok':'lost'}
+async function holdsLock(){return (await writerCheck())==='ok'}
 function persist(){if(!canWrite())return false;const r=R.writeRecords(store(),data,baseRaw);
- if(r.ok){baseRaw=r.raw;data.rev=r.rev;storageOk=true;return true}
+ if(r.ok){baseRaw=r.raw;data.rev=r.rev;storageOk=true;if(typeof notionNoteChanged==='function')notionNoteChanged();return true}
  if(r.reason==='conflict'){enterConflict();return false}
  if(storageOk&&store())toast('브라우저 저장에 실패했어요. 설정 → 데이터에서 백업을 저장해 주세요.'+(window.CuriBackup?.readPoint(store()).status==='present'?' 복구 지점이 공간을 차지하고 있다면, 백업을 저장한 뒤 복구 지점을 지우면 공간이 생길 수 있어요.':''));storageOk=false;return false}
 function abortAll(){for(const c of inflight.values())c.abort();inflight.clear();busy=false}
@@ -57,7 +70,7 @@ async function grantWriter(){hasLock=true;handing=true;gateProblem='';if(access=
 // Text typed in this tab but not yet saved when another tab takes over is shown on the read-only card, never silently dropped.
 let orphanInputs=[];for(const root of ['#main','#settingsBody'])$(root).addEventListener('input',e=>{if(e.target.matches('textarea,input'))e.target.dataset.dirty='1'});
 // Settings are closed when this tab stops being the writer, so the read-only / conflict card is never hidden behind the dialog.
-function lostLock(){hasLock=false;abortAll();if(access!=='reader'){orphanInputs=[...document.querySelectorAll('#main [data-dirty], #settingsBody [data-dirty]')].map(el=>el.value.trim()).filter(Boolean);pendingDraft=null;access='reader';closeSettings(true);render()}handOver();waitTurn()}
+function lostLock(){hasLock=false;abortAll();if(access!=='reader'){orphanInputs=[...document.querySelectorAll('#main [data-dirty], #settingsBody [data-dirty]')].map(el=>el.value.trim()).filter(Boolean);pendingDraft=null;access='reader';closeSettings(true);render()}if(typeof refreshNotionBlock==='function')refreshNotionBlock();handOver();waitTurn()}
 function waitTurn(){if(waitingTurn)return;waitingTurn=true;navigator.locks.request(LOCK,()=>{waitingTurn=false;grantWriter();return new Promise(()=>{})}).catch(()=>{waitingTurn=false;lostLock()})}
 function claim(steal=false){if(!navigator.locks){lockUnsupported=true;access='reader';return Promise.resolve()}
  return new Promise(ready=>{navigator.locks.request(LOCK,steal?{steal:true}:{ifAvailable:true},lock=>{if(!lock){access='reader';ready();waitTurn();return}grantWriter().then(ready);return new Promise(()=>{})}).catch(()=>{ready();lostLock()})})}

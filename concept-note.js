@@ -197,7 +197,7 @@
 
  /* ---------- rendering ---------- */
  const pad=n=>String(n).padStart(2,'0');
- const day=ms=>{if(!Number.isFinite(ms))return '';const x=new Date(ms);return `${x.getFullYear()}-${pad(x.getMonth()+1)}-${pad(x.getDate())}`};
+ const day=ms=>{if(!Number.isFinite(ms))return '';if(N)return N.when(ms).slice(0,10);const x=new Date(ms);return `${x.getFullYear()}-${pad(x.getMonth()+1)}-${pad(x.getDate())}`};
  const gen=g=>g?[g.provider==='manual-import'?'직접 가져온 JSON':g.provider,g.model].filter(Boolean).join(' · '):'';
  /** The note to export for this exploration: the learner's AI note when there is one, otherwise the basic note. */
  const noteFor=l=>(l?.conceptNote&&clean(l.conceptNote,l))||basic(l);

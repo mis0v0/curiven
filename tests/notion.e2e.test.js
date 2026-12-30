@@ -44,7 +44,7 @@ const MSG={archived:'이 노트의 Notion 페이지가 휴지통에 있어요. �
  unconfirmed:'Notion에 페이지가 만들어졌는지 확인하지 못했어요. 만들어졌을 수 있어서 다시 만들지 않았어요. 저장 위치를 Notion에서 확인한 뒤, 필요하면 ‘새 페이지로 저장’을 고를 수 있어요.',
  update_disabled:'이미 저장한 Notion 페이지는 CURIVEN이 바꾸지 않아요. Notion에서 고친 내용을 지킬 안전한 방법이 아직 없어서 업데이트를 꺼 두었어요. 원래 페이지는 그대로예요. 필요하면 새 페이지로 저장할 수 있어요.'};
 const refuse=(status,code)=>({status,json:{ok:false,code,error:MSG[code]||code}});
-function fakeNotion({connected=false,autoSave=false,saved=null}={}){const n={state:{available:true,connected,page:connected?PAGE:null,autoSave},saved,pending:false,failNext:0,unconfirmedNext:0,trash:false,unavailable:false,pages:0,
+function fakeNotion({connected=false,autoSave=false,saved=null}={}){const n={state:{available:true,connected,page:connected?PAGE:null,autoSave},saved,pending:false,failNext:0,unconfirmedNext:0,trash:false,unavailable:false,pages:0,created:[],
  async handle(action,body){
   if(action==='connect'){if(body.token!==TOKEN)return {status:401,json:{ok:false,error:'Notion 토큰이 올바르지 않거나 취소됐어요.'}};n.state={...n.state,connected:true,page:PAGE};return n.state}
   if(action==='auto'){n.state={...n.state,autoSave:!!body.autoSave};return n.state}
@@ -65,10 +65,14 @@ function fakeNotion({connected=false,autoSave=false,saved=null}={}){const n={sta
    if(n.saved)return n.saved.archived?refuse(409,'archived'):refuse(409,'update_disabled')}
   if(n.failNext){n.failNext--;return {status:400,json:{ok:false,code:'validation_error',error:'Notion이 노트를 받아들이지 않았어요: bad'}}}
   if(n.unconfirmedNext){n.unconfirmedNext--;n.pending=true;return refuse(503,'unconfirmed')}
-  n.pages++;n.pending=false;n.saved={url:`https://www.notion.so/0000000000004000800000000000000${n.pages}`,savedAt:'2026-11-22T12:00:00+00:00',contentKey:body.contentKey};
+  n.pages++;n.pending=false;n.saved={url:`https://www.notion.so/0000000000004000800000000000000${n.pages}`,savedAt:`2026-11-22T12:${String(n.pages).padStart(2,'0')}:00+00:00`,contentKey:body.contentKey};
+  n.created.push({...n.saved,markdown:body.markdown,title:body.title});   // every page this fake Notion really made (T1: a success is checked against it)
   return {...n.saved,action:mode==='new'?'new':'created'}}};return n}
 function done(){const l=clone(MEM);l.stage=5;l.maxStage=5;l.complete=true;return l}
 const raw=page=>page.evaluate(k=>localStorage.getItem(k),KEY);
+/** The note line that carries the save time: the only line a later render of the same note may change. */
+const STAMP=/^_CURIVEN에서 .*에 저장한 노트예요\..*_$/m;
+const stampOut=md=>{assert.equal((md.match(new RegExp(STAMP.source,'gm'))||[]).length,1,'one save-time line');return md.replace(STAMP,'_STAMP_')};
 /** The save dialog: open it from the completion screen's Notion button. */
 async function noteDialog(page){await page.click('#notionSaveBtn');await page.waitForSelector('#noteDialog[open]')}
 async function confirmSave(page){await noteDialog(page);await page.click('#noteConfirm')}
@@ -113,7 +117,7 @@ test('completion: first save through the dialog; afterwards view, a NEW page, do
  await shot(page,'d-save-dialog-desktop');
  await page.click('#noteDialog .settings-foot .btn.secondary');await page.waitForSelector('#noteDialog',{state:'detached'});assert.equal(saves(posts).length,0,'cancel sends nothing');
  await confirmSave(page);await page.waitForSelector('#notionOpen');
- assert.match(await page.textContent('#notionLine'),/Notion에 저장됨/);assert.equal(await page.getAttribute('#notionOpen','target'),'_blank');
+ await lineHas(page,/Notion에 저장됨/);assert.equal(await page.getAttribute('#notionOpen','target'),'_blank');
  const s=saves(posts)[0].body;
  assert.equal(s.explorationId,'mem');assert.equal(s.title,MEM.lesson.title);assert.equal(s.mode,'update','the first save: the default mode, which only ever creates the first page');
  assert.ok(s.markdown.includes(window_esc(MEM.drafts[0].text.split('\n')[0].slice(0,20))),'learner explanation present');
@@ -128,8 +132,27 @@ test('completion: first save through the dialog; afterwards view, a NEW page, do
  assert.equal(await page.textContent('#noteConfirm'),'새 페이지로 저장');assert.ok(await page.isEnabled('#noteConfirm'),'the learner may still keep a copy');
  await shot(page,'d-new-page-dialog-desktop');
  await page.keyboard.press('Escape');await page.waitForSelector('#noteDialog',{state:'detached'});assert.equal(saves(posts).length,1,'closing sends nothing');
- await confirmSave(page);await lineHas(page,/저장됨/);await page.waitForSelector('#notionOpen');
+ await confirmSave(page);
+ // "저장됨" is already on screen from the first save: wait until the press was checked again and its request sent (X1), then look.
+ await page.waitForSelector('#noteDialog',{state:'detached'});for(let i=0;i<400&&saves(posts).length<2;i++)await new Promise(r=>setTimeout(r,25));
+ await lineHas(page,/저장됨/);await page.waitForSelector('#notionOpen');
  assert.deepEqual(saves(posts).map(p=>[p.body.mode,p.body.confirm]),[['update',undefined],['new',true]],'the dialog’s confirm is the explicit choice of a new page');
+ // T1: the request is not the result. A second page was really made, the screen links IT, and the first page is as it was.
+ assert.equal(n.created.length,2,'the new-page save really made a second page');
+ assert.notEqual(n.created[1].url,n.created[0].url,'a new page has its own address');assert.notEqual(n.created[1].savedAt,n.created[0].savedAt,'and its own save time');
+ await page.waitForFunction(u=>document.getElementById('notionOpen')?.getAttribute('href')===u,n.created[1].url,{timeout:10000}).catch(()=>{});
+ assert.equal(await page.getAttribute('#notionOpen','href'),n.created[1].url,'“Notion에서 보기” opens the NEW page');
+ assert.equal(await page.evaluate(()=>notionSaves.get('mem').url),n.created[1].url,'the saved state is the new page');
+ assert.equal(n.created[0].markdown,s.markdown,'the first page keeps what it was saved with');assert.equal(n.created[0].url,'https://www.notion.so/00000000000040008000000000000001');
+ // T1 content (Codex F123 review §7): the second page holds exactly the second request's text – this note, whole – under its title.
+ const s2=saves(posts)[1].body,want=await page.evaluate(()=>{const l=data.lessons.find(x=>x.id==='mem'),C=window.CuriConcept;
+  return {title:C.noteFor(l).title||l.lesson?.title||l.topic,markdown:C.exportNotion(l),keySource:C.exportNotion(l,{now:0})}});
+ assert.equal(n.created[1].markdown,s2.markdown,'the second page holds exactly the text of the new-page request');assert.equal(n.created[1].title,s2.title);
+ assert.equal(n.created[1].title,want.title,'under this exploration\'s note title');assert.equal(want.title,MEM.lesson.title);
+ assert.equal(stampOut(n.created[1].markdown),stampOut(want.markdown),'the second page is this exploration\'s whole note (only the save-time line may differ)');
+ assert.equal(await page.evaluate(x=>sha256(x),n.created[1].markdown.replace(STAMP,()=>want.keySource.match(STAMP)[0])),n.created[1].contentKey,'its key is the key of the text on the page');
+ assert.equal(await page.evaluate(()=>notionSaves.get('mem').contentKey),n.created[1].contentKey,'and the key the screen keeps');
+ assert.ok(['처음 궁금했던 것','## 핵심 개념','## 출처와 신뢰도','<toggle>\n학습 기록','### 원래 기록','</toggle>'].every(h=>n.created[1].markdown.includes(h)),'every block of the note is on the second page');
  assert.equal(await raw(page),before,'saving to Notion never changes the learning record');assert.deepEqual(dialogs,[]);
  await shot(page,'d-completion-saved-desktop',true);assert.deepEqual(errors,[]);await ctx.close();
 });
@@ -154,7 +177,9 @@ test('auto-save runs once on completion; it never reaches a saved page; nothing 
  assert.equal(saves(posts).length,1,'re-opening the completion screen does not save again');await ctx.close();
  // an exploration that already has a page (e.g. records restored) completes with auto-save on: refused, real state shown
  const m=fakeNotion({connected:true,autoSave:true,saved:SAVED()});const t2=await open([clone(l)],'mem',m);
- await t2.page.click('text=학습 마무리하기 →');await closeAtlas(t2.page);await t2.page.waitForSelector('#notionOpen');await lineHas(t2.page,/Notion에 저장됨/);
+ await t2.page.click('text=학습 마무리하기 →');await closeAtlas(t2.page);await t2.page.waitForSelector('#notionOpen');
+ // SAVED() holds a content key that is not this note's, so the real state is an older page (never 'saved and current').
+ await lineHas(t2.page,/^Notion 페이지는 그 전 상태예요\./);
  assert.deepEqual(saves(t2.posts).map(p=>p.body.mode),['update']);assert.equal(m.pages,0,'nothing created, nothing replaced');
  assert.equal(await t2.page.getAttribute('#notionOpen','href'),'https://www.notion.so/saved');
  assert.deepEqual(await t2.page.locator(ACTIONS).allTextContents(),['Notion에서 보기 ↗','새 페이지로 저장','학습 과정 기록 다운로드']);
@@ -174,7 +199,7 @@ test('saved earlier: viewing asks only for CURIVEN’s record; a stale client’
  assert.deepEqual(await page.locator(ACTIONS).allTextContents(),['Notion에서 보기 ↗','새 페이지로 저장','학습 과정 기록 다운로드']);
  await noteDialog(page);await page.waitForTimeout(200);assert.deepEqual([...new Set(posts.map(p=>p.action))],['entry'],'viewing and opening the dialog ask Notion nothing');
  await page.keyboard.press('Escape');
- await page.evaluate(()=>saveToNotion(data.lessons[0],'update'));await page.waitForSelector('#notionOpen');await lineHas(page,/Notion에 저장됨/);
+ await page.evaluate(()=>saveToNotion(data.lessons[0],'update'));await page.waitForSelector('#notionOpen');await lineHas(page,/^Notion 페이지는 그 전 상태예요\./);   // SAVED(): another content key
  await page.evaluate(()=>post('/api/notion/save',{explorationId:'mem',title:'t',markdown:'x',mode:'overwrite',confirm:true}).catch(e=>e.code)).then(c=>assert.equal(c,'overwrite_disabled'));
  assert.equal(n.pages,0,'nothing created or replaced');assert.deepEqual(saves(posts).map(p=>p.body.mode),['update','overwrite']);
  assert.equal(posts.filter(p=>p.action==='entry').length,2,'after the refusal the saved state is read again');assert.deepEqual(errors,[]);await ctx.close();

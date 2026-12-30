@@ -1049,8 +1049,9 @@ class Handler(BaseHTTPRequestHandler):
             elif action == 'test': out = NOTION.test()
             elif action == 'auto': out = NOTION.set_auto(bool(body.get('autoSave')))
             elif action == 'disconnect': out = NOTION.disconnect()
-            elif action == 'entry': out = {'saved': NOTION.entry(body.get('explorationId'))}
-            elif action == 'save': out = NOTION.save(body.get('explorationId'), body.get('title'), body.get('markdown'), body.get('mode') or 'update', body.get('contentKey'), body.get('confirm') is True)
+            elif action == 'entry': out = NOTION.lookup(body.get('explorationId'))
+            elif action == 'save': out = NOTION.save(body.get('explorationId'), body.get('title'), body.get('markdown'), body.get('mode') or 'update', body.get('contentKey'), body.get('confirm') is True,
+                                                     body.get('expect') if isinstance(body.get('expect'), str) else None)
             elif action == 'check': out = NOTION.check(body.get('explorationId'))
             elif action == 'reconnect': out = NOTION.reconnect(body.get('explorationId'))
             else: self.send_error(404); return
