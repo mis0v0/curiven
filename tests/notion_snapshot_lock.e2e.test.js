@@ -186,14 +186,34 @@ const STAMP=/^_CURIVEN에서 .*에 저장한 노트예요\..*_$/m;
 const stamp=md=>{assert.equal((md.match(new RegExp(STAMP.source,'gm'))||[]).length,1,'one save-time line');return md.replace(STAMP,'_STAMP_')};
 /** A text with its save-time line replaced by the key source's (the key's fixed time) – what the content key is computed from. */
 const keyed=(md,src)=>md.replace(STAMP,()=>src.match(STAMP)[0]);
+// W1-T1: the save-time line itself, checked before it is set aside: the exact sentence, a real date and minute, and a
+// minute the save really happened in – from just before the press to just after the answer, on the browser's own zone.
+// The expected minutes are written out here with Intl, not with the note module's formatter, so a wrong formatter is not
+// trusted twice. A save is far shorter than two minutes, so at most three minutes are accepted (within Codex's ±2).
+const STAMP_LINE=/^_CURIVEN에서 (\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})에 저장한 노트예요\. 모든 원본 기록은 CURIVEN과 백업 파일\(JSON\)에 있어요\._$/;
+const browserClock=page=>page.evaluate(()=>({at:Date.now(),zone:Intl.DateTimeFormat().resolvedOptions().timeZone}));
+const wallMinute=(ms,zone)=>{const p={};for(const x of new Intl.DateTimeFormat('en-US',{timeZone:zone,hourCycle:'h23',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}).formatToParts(ms))p[x.type]=x.value;
+ return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}`};
+const saveMinutes=(from,to)=>{assert.equal(to.zone,from.zone,'one browser zone');assert.ok(to.at>=from.at,'the browser clock did not go back');
+ assert.ok(to.at-from.at<=120000,'the save took under two minutes (so the accepted minutes stay within ±2 minutes of it)');
+ const out=[];for(let m=from.at-from.at%60000;m<=to.at;m+=60000)out.push(wallMinute(m,from.zone));return out};
+const checkStampLine=(md,from,to)=>{const lines=md.split('\n').filter(x=>x.startsWith('_CURIVEN에서 '));
+ assert.equal(lines.length,1,'exactly one save-time line');const m=lines[0].match(STAMP_LINE);
+ assert.ok(m,'the save-time line is exactly “_CURIVEN에서 YYYY-MM-DD HH:MM에 저장한 노트예요. 모든 원본 기록은 CURIVEN과 백업 파일(JSON)에 있어요._”: '+lines[0]);
+ const [y,mo,d,h,mi]=m.slice(1).map(Number),u=new Date(Date.UTC(y,mo-1,d,h,mi));
+ assert.ok(h<24&&mi<60&&u.getUTCFullYear()===y&&u.getUTCMonth()===mo-1&&u.getUTCDate()===d,'a real date and minute: '+lines[0]);
+ const ok=saveMinutes(from,to),at=`${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}`;
+ assert.ok(ok.includes(at),`the save time is a minute of the save on the browser's clock (${from.zone}): ${at} not in ${ok.join(', ')}`)};
+// end W1-T1 save-time helpers
 /** What the note of an exploration is now, rendered by the note module itself (title rule written out here, not borrowed). */
 const expectedNote=(page,id)=>page.evaluate(i=>{const l=data.lessons.find(x=>x.id===i),C=window.CuriConcept;
  return {title:C.noteFor(l).title||l.lesson?.title||l.topic,markdown:C.exportNotion(l),keySource:C.exportNotion(l,{now:0})}},id);
 test('T1 a confirmed new page is really new: its own page, address and time; shown and recorded; the first page untouched',T,async()=>{const w=await world();try{await w.seed([rec('A')]);const seeded=Date.now();
  const first=led(w),firstMd=w.pages.get(first.pageId).md;assert.equal(w.pages.size,1);
  const {page,ctx}=await w.open([rec('A')]);await page.waitForSelector('#notionOpen');while(Date.now()-seeded<1100)await sleep(50);   // another second: a new save time can be told apart
+ const pressed=await browserClock(page);   // W1-T1 save window: from just before the press …
  await page.click('#notionSaveBtn:not([disabled])');await page.waitForSelector('#noteDialog[open] #noteConfirm');await page.click('#noteConfirm');
- await until(()=>w.saves.length===1&&w.saves[0].status,'answered');await sleep(300);
+ await until(()=>w.saves.length===1&&w.saves[0].status,'answered');const replied=await browserClock(page);await sleep(300);   // … to just after the answer
  assert.deepEqual(w.saves.map(s=>[s.mode,s.confirm,s.status]),[['new',true,200]]);
  const now=led(w),made=[...w.pages.keys()].filter(id=>id!==first.pageId);
  assert.equal(w.posts(),1,'one page creation reached Notion');assert.equal(made.length,1,'Notion has exactly one more page');
@@ -205,6 +225,7 @@ test('T1 a confirmed new page is really new: its own page, address and time; sho
  assert.ok(second&&typeof second.md==='string','Notion has the second page\'s text');assert.equal(second.parent,DEST,'under the chosen page');
  assert.equal(second.title,want.title,'the second page\'s title is this exploration\'s note title');assert.equal(w.saves[0].title,want.title,'and was asked for');
  assert.equal(second.md,w.saves[0].markdown,'the second page holds exactly the requested text');
+ checkStampLine(second.md,pressed,replied);   // W1-T1: the one line set aside below is itself right
  assert.equal(stamp(second.md),stamp(want.markdown),'the second page\'s text is this exploration\'s whole note (only the save-time line may differ)');
  assert.notEqual(second.md,firstMd,'not the first page\'s text');
  assert.equal(await page.evaluate(s=>(window.__sha||sha256)(s),keyed(second.md,want.keySource)),now.contentKey,'the key on record is the key of the text on the page');
