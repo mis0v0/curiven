@@ -165,7 +165,8 @@ function drawNotionBlock(box,l){box.replaceChildren();const s=notionState,sv=not
   // "Saved" is said only once the comparison is done (the line is a live region). The Notion page is never changed by
   // CURIVEN: when the note changed since the save, the page is named as older.
   showFreshness(box,line,l,sv)}
- else if(st==='archived'){line.className='notion-line msg';line.textContent=sv.error||'Notion 휴지통에 있는 노트예요.';if(writable)row.append(saveNew(),reconnect());row.append(jb)}
+ else if(st==='archived'){line.className='notion-line msg';line.textContent=(sv.error||'Notion 휴지통에 있는 노트예요.')+(!writable?'':ledgerBasis.has(l.id)?' 원래 페이지는 그대로 두고 ‘새 페이지로 저장’으로 새 페이지를 만들 수 있어요.':' CURIVEN의 저장 기록을 다시 확인하고 있어요…');
+  if(writable)row.append(saveNew(),reconnect());row.append(jb)}   // N3: a new page is offered only once the ledger state (basis) is known
  else if(st==='unavailable'){line.className='notion-line msg';line.textContent=sv.error;if(writable)row.append(reconnect(),saveNew());row.append(jb)}
  else if(st==='unconfirmed'){line.className='notion-line msg';line.textContent=sv.error||UNCONFIRMED_TEXT;if(s.page?.url)row.append(linkButton('저장 위치 열기 ↗',s.page.url,'notionDest'));
   if(writable)row.append(saveNew('지난번 저장이 Notion에 이미 만들어졌을 수 있어요. 새 페이지를 만들면 같은 노트가 두 개가 될 수 있어요. 저장 위치를 확인했나요? 새 페이지를 만들까요?'));row.append(jb)}
@@ -275,7 +276,8 @@ async function sendSave(l,mode,body,prev){
  try{const j=await post('/api/notion/save',body);notionSaves.set(l.id,{state:'saved',url:j.url,savedAt:j.savedAt,contentKey:j.contentKey,title:j.title});ledgerBasis.set(l.id,typeof j.basis==='string'?j.basis:null)}
  catch(e){const net=e instanceof TypeError&&!e.status;
   if(e.code==='update_disabled'||e.code==='changed'){notionSaves.delete(l.id);entryAsked.delete(l.id);ledgerBasis.delete(l.id);entryUnknown.set(l.id,e.code==='changed'?'changed':'exists')}   // the ledger is not what this tab showed: read it again, offer nothing meanwhile
-  else if(e.code==='archived')notionSaves.set(l.id,{state:'archived',url:prev?.url,savedAt:prev?.savedAt,contentKey:prev?.contentKey,title:prev?.title});
+  else if(e.code==='archived'){notionSaves.set(l.id,{state:'archived',url:prev?.url,savedAt:prev?.savedAt,contentKey:prev?.contentKey,title:prev?.title});
+   ledgerBasis.delete(l.id);lookupEntry(l,true)}   // N3: this save dropped any lookup in flight, and the record may differ from what this tab knew: read it again
   else if(e.code==='unavailable')notionSaves.set(l.id,{state:'unavailable',error:e.message,url:prev?.url});
   else if(e.code==='unconfirmed'){notionSaves.set(l.id,{state:'unconfirmed',error:e.message});lookupEntry(l,true)}   // its basis is the server's new record
   else notionSaves.set(l.id,{state:'error',mode,error:net?'CURIVEN 서버와 연결이 끊겼어요.':e.message,url:prev?.url})}}
