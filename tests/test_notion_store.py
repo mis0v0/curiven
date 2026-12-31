@@ -5,7 +5,7 @@ Everything runs on synthetic stores in temporary folders against the FAKE Notion
 OS processes are real (tests/notion_store_child.py runs the production NotionLink.save()); crashes are os._exit() at a
 named point. These tests show the store's behaviour on this machine's local filesystem — not on network filesystems,
 and not against power loss (fsync / F_FULLFSYNC are called, but no test can pull the plug)."""
-import json, os, stat, subprocess, sys, tempfile, threading, time, unittest
+import fcntl, json, os, stat, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -15,7 +15,21 @@ import notion_link  # noqa: E402
 from test_notion import FakeNotion, TOKEN, DEST, NOTE, snapshot  # noqa: E402
 
 CHILD = str(ROOT / 'tests' / 'notion_store_child.py')
-LEDGER, CONFIG = 'notion-pages.json', 'notion.json'
+LEDGER, CONFIG, LOCK = 'notion-pages.json', 'notion.json', notion_link.NotionLink.LOCKFILE
+READY_TIMEOUT = 20.0   # TG2: seconds a spawned child may take to really hold its lock (start-up on a busy machine) — a
+                       # bound for the test only, apart from the product's lock deadlines (1 s operation lock, 10 s store lock)
+
+
+def held_elsewhere(path):
+    """TG2: True when another open file description holds an exclusive flock on `path` — checked without waiting (a probe
+    that finds the lock free has it for an instant and lets go at once). A lock file that does not exist yet is not held."""
+    try: fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError: return False
+    try:
+        try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError: return True
+        return False
+    finally: os.close(fd)
 
 
 class Store(unittest.TestCase):
@@ -40,6 +54,39 @@ class Store(unittest.TestCase):
         out, err = p.communicate(timeout=timeout); lines = out.strip().splitlines()
         return json.loads(lines[-1]) if lines else {'exit': p.returncode, 'stderr': err.strip()[-300:]}
     def child(self, **kw): return self.result(self.spawn(**kw))
+    def ready(self, p, lock, what, reserved=None):
+        """TG2, in place of a fixed sleep: returns once the child p really holds `lock` (a flock on it held elsewhere while p
+        is alive — nothing else in these tests holds one then) and, with reserved=eid, once p's reservation of eid is in the
+        journal. Fails, after killing and reaping p, if p exits first, if it reserved without the lock, if the lock cannot be
+        checked, or if it is not there within READY_TIMEOUT. Whatever fails later, p is killed and reaped when the test ends."""
+        path, deadline = self.dir / lock, time.monotonic() + READY_TIMEOUT
+        self.addCleanup(self.reap, p)
+        def stop(why):
+            out, err = self.reap(p)
+            self.fail(f'not ready: {why} (exit {p.returncode}; stdout {out.strip()[-200:]!r}; stderr {err.strip()[-400:]!r})')
+        while True:
+            if p.poll() is not None: stop(f'the child exited before it held {what}')
+            booked = reserved is None or any(j.get('event') == 'reserved' and j.get('eid') == reserved for j in self.journal_lines())
+            try: held = held_elsewhere(path)
+            except OSError as e: stop(f'{what} could not be checked: {e!r}')
+            if booked and held and p.poll() is None: return
+            if booked and reserved is not None: stop(f'the child reserved {reserved} without holding {what}')
+            if time.monotonic() >= deadline: stop(f'the child did not hold {what} within {READY_TIMEOUT:g} s')
+            time.sleep(0.01)
+    @staticmethod
+    def reap(p):
+        """Kills p if it still runs and collects its output (closing its pipes); a no-op once result() has read it."""
+        if p.poll() is None: p.kill()
+        return p.communicate(timeout=10) if not p.stdout.closed else ('', '')
+    def journal_lines(self):
+        """The journal as it is now; a line still being appended is skipped (for ready() only)."""
+        try: text = (self.dir / 'notion-journal.jsonl').read_text()
+        except FileNotFoundError: return []
+        out = []
+        for x in text.splitlines():
+            try: out.append(json.loads(x))
+            except ValueError: pass
+        return out
     def creates(self): return [c for c in self.fake.calls if c[0] == 'POST' and c[1] == '/v1/pages']
     def ledger(self): return json.loads((self.dir / LEDGER).read_text())
     def journal(self):
@@ -134,18 +181,18 @@ class Crashes(Store):
         led = self.ledger(); self.assertEqual(led['other'], json.loads(before)['other']); self.assertTrue(notion_link._valid_ledger(led))
 
     def test_a_dead_lock_holder_never_blocks_and_a_live_one_times_out_safely(self):
-        p = self.spawn(eid='holder', crash='hold_store_lock', hold=2.0); time.sleep(0.8)   # it now holds the store lock
+        p = self.spawn(eid='holder', crash='hold_store_lock', hold=2.0); self.ready(p, LOCK, 'the store lock')   # it now holds the store lock
         t0 = time.monotonic(); r = self.link.save('mem', '기억', NOTE); waited = time.monotonic() - t0
         self.assertEqual(r['action'], 'created'); self.assertGreater(waited, 0.5, 'it waited for the holder'); self.assertLess(waited, 9)
         self.assertEqual(self.result(p).get('exit'), 17); self.assertNotIn('holder', self.ledger(), 'the holder died before writing')
-        p = self.spawn(eid='holder2', crash='hold_store_lock', hold=4.0); time.sleep(0.8)
+        p = self.spawn(eid='holder2', crash='hold_store_lock', hold=4.0); self.ready(p, LOCK, 'the store lock')
         orig = notion_link.NotionLink._store_lock
         with mock.patch.object(notion_link.NotionLink, '_store_lock', lambda s: s._flock(s.dir / s.LOCKFILE, 0.5, 'store_locked')):
             self.fake.calls.clear(); self.assertEqual(self.code(self.link.save, 'mem4', '넷', NOTE), 'store_locked'); self.assertEqual(self.fake.calls, [])
         self.assertIs(notion_link.NotionLink._store_lock, orig); self.result(p)
         self.assertEqual(self.link.save('mem4', '넷', NOTE)['action'], 'created', 'free again once the holder is gone')
         # the exploration lock is dropped with its process too
-        self.slow_posts(2.0); p = self.spawn(eid='mem5', crash='after_post'); time.sleep(0.8)
+        self.slow_posts(2.0); p = self.spawn(eid='mem5', crash='after_post'); self.ready(p, 'locks/mem5.lock', "mem5's operation lock", reserved='mem5')
         self.assertEqual(self.code(self.link.check, 'mem5'), 'busy', 'held while that process is alive')
         self.assertEqual(self.result(p).get('exit'), 17); self.assertEqual(self.code(self.link.check, 'mem5'), 'no_page')
 
