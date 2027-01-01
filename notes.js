@@ -41,8 +41,12 @@
  function fence(code,lang=''){const run=Math.max(2,...(String(code).match(/`+/g)||['']).map(x=>x.length));const f='`'.repeat(run+1);return `${f}${lang}\n${code}\n${f}`}
  const quote=block=>block.split('\n').map(x=>x?'> '+x:'>').join('\n');
  const pad=n=>String(n).padStart(2,'0');
- function when(ms){if(!Number.isFinite(ms))return '기록 없음';const d=new Date(ms);return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`}
- const evTime=e=>{const t=Date.parse(e?.at);return Number.isFinite(t)?t:null};
+ let zone=null; // null: this device's clock; otherwise ms → UTC offset (ms) of the zone being written
+ /** Runs fn (synchronous) with every time of the note written on another zone's clock. Only for comparing content keys. */
+ function inZone(offset,fn){const was=zone;zone=offset;try{return fn()}finally{zone=was}}
+ function when(ms){if(!Number.isFinite(ms))return '기록 없음';if(zone)return new Date(ms+zone(ms)).toISOString().slice(0,16).replace('T',' ');const d=new Date(ms);return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`}
+ // A date-time without a zone is a clock reading: it means that time in the zone being written (as Date.parse does for this device).
+ const evTime=e=>{let t=Date.parse(e?.at);if(zone&&/T[\d:.]+$/.test(e?.at)){const wall=Date.parse(e.at+'Z');if(Number.isFinite(wall))t=wall-zone(wall)}return Number.isFinite(t)?t:null};
  const title=t=>L?L.scenarioTitle(t):String(t||'');
  const key=t=>L?L.normQuote(t):String(t||'').toLowerCase();
  const link=(label,url)=>`[${label}](${String(url).replace(/\(/g,'%28').replace(/\)/g,'%29')})`;
@@ -224,6 +228,6 @@
 
  /** The learning history that follows a concept note (Phase 2E): see lessonMarkdown `history`. */
  const historyMarkdown=(l,o={})=>lessonMarkdown(l,{...o,history:true});
- const api={lessonMarkdown,historyMarkdown,esc,rich,fence,suggestions,aiQuestions,myQuestions,myIdeas,fileName,when};
+ const api={lessonMarkdown,historyMarkdown,esc,rich,fence,suggestions,aiQuestions,myQuestions,myIdeas,fileName,when,inZone};
  if(typeof module==='object'&&module.exports)module.exports=api;else root.CuriNotes=api;
 })(typeof window!=='undefined'?window:globalThis);

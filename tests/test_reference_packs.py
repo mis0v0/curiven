@@ -369,7 +369,7 @@ class NothingServedOrChanged(unittest.TestCase):
         src = (ROOT / 'tools' / 'validate_reference_packs.py').read_text()
         for w in ["open(p, 'w'", '.write_text(', '.write_bytes(', 'localStorage']:
             self.assertNotIn(w, src)
-        for f in ('index.html', 'learning.js', 'records.js', 'constellation.js', 'boundary.js', 'boundary-ui.js'):
+        for f in ('index.html', 'app.js', 'learning.js', 'records.js', 'constellation.js', 'boundary.js', 'boundary-ui.js'):
             self.assertNotIn('reference-packs', (ROOT / f).read_text(), f'{f}: browser code never reads packs directly')
         # Stage B1: the server reads packs only through pilot_packs, only on the dev-gated /api/pilot/ route
         # (see tests/test_boundary_pilot.py), and the adapter is read-only like the validator.

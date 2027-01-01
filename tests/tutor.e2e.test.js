@@ -5,7 +5,7 @@
 // Optional: SCREEN_DIR=<dir> saves screenshots; TIMING_OUT=<file> writes scripted timings.
 'use strict';
 const {isolatedEnv}=require('./isolation.js');
-const {openSettings,closeSettings,importFile,clickExport}=require('./ui_helpers.js');
+const {openSettings,closeSettings,importFile,clickExport,confirmRestore}=require('./ui_helpers.js');
 const test=require('node:test');const assert=require('node:assert/strict');
 const {spawn}=require('node:child_process');const fs=require('node:fs');const path=require('node:path');
 const {chromium}=require('playwright-core');
@@ -228,12 +228,16 @@ test('8–9 Markdown note (Korean, code blocks, verbatim learner text) next to a
  await page.keyboard.press('Escape');await page.waitForSelector('#noteDialog',{state:'detached'});
  const [jd]=await Promise.all([page.waitForEvent('download'),clickExport(page)]);
  const backup=JSON.parse(fs.readFileSync(await jd.path(),'utf8'));
- assert.deepEqual(Object.keys(backup),['format','profileVersion','profile','lessons','active','rev']);assert.equal(backup.format,'curiven-v01');
+ assert.deepEqual(Object.keys(backup),['format','backup','profileVersion','profile','lessons','active','rev']);assert.equal(backup.format,'curiven-v01');
+ assert.deepEqual(Object.keys(backup.backup),['version','createdAt','algorithm','sha256','lessonCount','note'],'integrity metadata only — no secrets');
  assert.deepEqual(backup.lessons[0].dialogue,s.dialogue,'JSON keeps the whole conversation losslessly');assert.deepEqual(backup.lessons[0].drafts,s.drafts);
- // Re-import the JSON: the conversation comes back exactly.
- const file=path.join(require('node:os').tmpdir(),`curiven-tutor-${PORT}.json`);fs.writeFileSync(file,JSON.stringify({...backup,lessons:[{...backup.lessons[0],id:'Z'}],active:'Z'}));
- await importFile(page,file);await page.waitForFunction(()=>JSON.parse(localStorage.getItem('curiven-v01-personal')).active==='Z');
- const after=(await stored(page)).lessons[0];assert.deepEqual(after.dialogue,s.dialogue);
+ // Re-import the JSON: an edited file that keeps the old checksum is refused; without one it merges, conversation intact.
+ const file=path.join(require('node:os').tmpdir(),`curiven-tutor-${PORT}.json`);const edited={...backup,lessons:[{...backup.lessons[0],id:'Z'}],active:'Z'};
+ fs.writeFileSync(file,JSON.stringify(edited));await importFile(page,file);await page.waitForSelector('#restoreBlocked');
+ assert.match(await page.textContent('#restoreBlocked'),/백업을 만들 때와 달라요/);assert.equal((await stored(page)).lessons.length,1);
+ const {backup:_meta,...legacy}=edited;fs.writeFileSync(file,JSON.stringify(legacy));await importFile(page,file);await confirmRestore(page);
+ const all=(await stored(page)).lessons;assert.deepEqual(all.map(l=>l.id),[s.id,'Z']);assert.deepEqual(all[0],s,'existing record untouched');
+ const after=all[1];assert.deepEqual(after.dialogue,s.dialogue);assert.deepEqual(after.drafts,s.drafts);
  assert.deepEqual(errors,[]);await ctx.close();
 });
 

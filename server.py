@@ -811,14 +811,18 @@ AUTH_CODES = {'sign_in_required', 'sharing_not_enabled', 'reauth_required', 'inv
               'invalid_refresh_token', 'token_expired', 'refresh_token_expired', 'refresh_token_invalidated', 'refresh_token_reused',
               'subscription_sharing_invalid_user', 'invalid_token', 'invalid_api_key'}
 
+# Node.js runtime refusals (chatgpt_bridge.resolve_node and the bridge's own start-up check): fixed messages that name
+# only the version and the policy, never a path.
+NODE_CODES = ('node_missing', 'node_invalid', 'node_unsupported', 'node_check_failed', 'node_mismatch')
+
 def chatgpt_error(e):
     """(HTTP status, safe JSON body) for a bridge error. Never includes request text or credentials."""
     code = e.code
     status = (401 if code in AUTH_CODES else 429 if code == 'subscription_sharing_usage_limit_exceeded'
               else 403 if code in ('subscription_sharing_user_not_eligible', 'storage_encryption_unavailable')
-              else 503 if code in ('sdk_missing', 'node_missing', 'bridge_unavailable') or e.retryable else 502)
+              else 503 if code in ('sdk_missing', 'bridge_unavailable') + NODE_CODES or e.retryable else 502)
     body = {'ok': False, 'code': code, 'retryable': bool(e.retryable),
-            'error': CHATGPT_MESSAGES.get(code) or f'ChatGPT 요청 실패 ({code}). {e.message}'[:300]}
+            'error': CHATGPT_MESSAGES.get(code) or (e.message[:300] if code in NODE_CODES else f'ChatGPT 요청 실패 ({code}). {e.message}'[:300])}
     if e.request_id and isinstance(e.request_id, str): body['requestId'] = e.request_id[:100]
     if code == 'subscription_sharing_usage_limit_exceeded': body['usageUrl'] = USAGE_URL
     return status, body
@@ -899,7 +903,14 @@ def check_isolation():
         print('CURIVEN test mode: refusing to start — ' + '; '.join(problems), file=sys.stderr, flush=True); sys.exit(78)
 if __name__ == '__main__': check_isolation()
 NOTION = notion_link.NotionLink()
-STATIC = ('/', '/index.html', '/constellation.css', '/constellation.js', '/profile.js', '/records.js', '/learning.js', '/boundary.js', '/boundary-ui.js', '/boundary.css', '/tutor.js', '/tutor-ui.js', '/notes.js', '/concept-note.js', '/journey.js', '/tutor.css', '/settings-ui.js', '/settings.css', '/notion-ui.js', '/concept-ui.js', '/material.js', '/material-ui.js', '/home-ui.js', '/tokens.css', '/copy.js', '/atlas-layout.js')
+STATIC = ('/', '/index.html', '/constellation.css', '/constellation.js', '/profile.js', '/records.js', '/backup.js', '/learning.js', '/boundary.js', '/boundary-ui.js', '/boundary.css', '/tutor.js', '/tutor-ui.js', '/notes.js', '/concept-note.js', '/journey.js', '/tutor.css', '/settings-ui.js', '/settings.css', '/notion-ui.js', '/concept-ui.js', '/material.js', '/material-ui.js', '/home-ui.js', '/tokens.css', '/copy.js', '/atlas-layout.js', '/app.js', '/app.css')
+
+
+# Every response. The page is the server's own static files: no inline script or style, no style attributes, no eval,
+# no external origin. Styles set through the CSSOM (element.style) are not affected by style-src. Nothing loads images,
+# fonts, media, frames or workers, so default-src 'none' covers them; downloads use blob: links (a navigation, not a load).
+CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+       "base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'")
 
 
 class LoopbackHTTPServer(ThreadingHTTPServer):
@@ -927,7 +938,7 @@ class Handler(BaseHTTPRequestHandler):
     def _security_headers(self):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('X-Frame-Options', 'DENY')
-        self.send_header('Content-Security-Policy', "frame-ancestors 'none'")
+        self.send_header('Content-Security-Policy', CSP)
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
         self.send_header('Cache-Control', 'no-store')
@@ -1038,8 +1049,9 @@ class Handler(BaseHTTPRequestHandler):
             elif action == 'test': out = NOTION.test()
             elif action == 'auto': out = NOTION.set_auto(bool(body.get('autoSave')))
             elif action == 'disconnect': out = NOTION.disconnect()
-            elif action == 'entry': out = {'saved': NOTION.entry(body.get('explorationId'))}
-            elif action == 'save': out = NOTION.save(body.get('explorationId'), body.get('title'), body.get('markdown'), body.get('mode') or 'update', body.get('contentKey'), body.get('confirm') is True)
+            elif action == 'entry': out = NOTION.lookup(body.get('explorationId'))
+            elif action == 'save': out = NOTION.save(body.get('explorationId'), body.get('title'), body.get('markdown'), body.get('mode') or 'update', body.get('contentKey'), body.get('confirm') is True,
+                                                     body.get('expect') if isinstance(body.get('expect'), str) else None)
             elif action == 'check': out = NOTION.check(body.get('explorationId'))
             elif action == 'reconnect': out = NOTION.reconnect(body.get('explorationId'))
             else: self.send_error(404); return

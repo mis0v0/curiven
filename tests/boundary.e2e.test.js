@@ -4,7 +4,7 @@
 //   Optional: SCREEN_DIR=<dir> saves desktop/mobile screenshots; TIMING_OUT=<file> saves step timings.
 'use strict';
 const {isolatedEnv}=require('./isolation.js');
-const {openSettings,closeSettings,importFile,clickExport}=require('./ui_helpers.js');
+const {openSettings,closeSettings,importFile,clickExport,confirmRestore}=require('./ui_helpers.js');
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const {spawn}=require('node:child_process');
@@ -176,6 +176,21 @@ test('AI feedback failure on the boundary explanation keeps the text and offers 
  assert.deepEqual(t.errors,[]);await t.ctx.close();
 });
 
+test('stored boundary feedback this page cannot read: a new review is stored, the unreadable original is kept aside',async()=>{
+ const t=await open(DEV),p=await t.page();
+ await startPilot(p);await predictions(p,[['S1','다시 연결 안 될 것 같아요'],['S2','이것도 안 될 것 같아요']]);await toExplain(p);
+ await p.fill('#b-explain',B_TEXT);await p.locator('#bExplain').locator('text=설명 저장 + AI 검토').click();await p.waitForSelector('#bExplain .fb-provenance');
+ // Synthetic: the saved feedback becomes a value this version cannot read (damaged, or a form it does not know).
+ const BAD={schema:2,summary:'',unknownPart:{kept:'원래 저장된 값'}};
+ await p.evaluate(([k,bad])=>{const s=JSON.parse(localStorage.getItem(k));s.lessons[0].boundary.explanation.feedback=bad;localStorage.setItem(k,JSON.stringify(s))},[KEY,BAD]);
+ await p.reload();await p.waitForFunction(()=>/형식이 올바르지 않아/.test(document.querySelector('#bFeedbackState')?.textContent||''));
+ await p.click('#bFeedbackRetry');await p.waitForSelector('#bExplain .fb-provenance');
+ const ex=(await stored(p)).lessons[0].boundary.explanation;
+ assert.equal(ex.text,B_TEXT);assert.equal(typeof ex.feedback.summary,'string');assert.ok(ex.feedback.summary.length>0,'the new review is stored');
+ assert.deepEqual(ex.feedbackUnreadable,BAD,'the value it replaced is kept exactly as it was stored');
+ assert.deepEqual(t.errors,[]);await t.ctx.close();
+});
+
 test('cross-tab takeover while typing a prediction: the other tab gets the lock, typed text is not lost',async()=>{
  const t=await open(),a=await t.page();await startPilot(a);
  await a.fill('#b-pred-S1','아직 저장하지 않은 내 예측이에요');
@@ -193,7 +208,7 @@ test('export/import keeps boundary evidence; historical and normal-route records
  const exported=JSON.parse(fs.readFileSync(file,'utf8'));
  assert.equal(exported.format,'curiven-v01');assert.deepEqual(exported.lessons[0].boundary,before);
  // Import into a fresh browser profile on the dev page.
- const u=await open(),q=await u.page();q.on('dialog',d=>d.accept());await importFile(q,file);
+ const u=await open(),q=await u.page();q.on('dialog',d=>d.accept());await importFile(q,file);await confirmRestore(q);
  await q.waitForFunction(()=>JSON.parse(localStorage.getItem('curiven-v01-personal'))?.lessons?.length===1);
  assert.deepEqual((await stored(q)).lessons[0].boundary,before);
  await q.goto(DEV);await q.waitForSelector('#bSit-S2 .boundary-compare');

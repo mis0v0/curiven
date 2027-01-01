@@ -4,7 +4,7 @@
 const test=require('node:test');const assert=require('node:assert/strict');
 const fs=require('node:fs');const path=require('node:path');const T=require('../tutor.js');
 const ROOT=path.resolve(__dirname,'..');
-const UI=['index.html','copy.js','home-ui.js','tutor-ui.js','settings-ui.js','notion-ui.js','material-ui.js','boundary-ui.js','constellation.js','notes.js','journey.js'];
+const UI=['index.html','app.js','copy.js','home-ui.js','tutor-ui.js','settings-ui.js','notion-ui.js','material-ui.js','boundary-ui.js','constellation.js','notes.js','journey.js'];
 // String literals that contain Hangul (learner-facing copy).
 function strings(file){const src=fs.readFileSync(path.join(ROOT,file),'utf8'),out=[];const re=/(['`])((?:\\.|(?!\1)[^\\\n])*)\1/g;let m;
  while((m=re.exec(src)))if(/[가-힣]/.test(m[2]))out.push({file,line:src.slice(0,m.index).split('\n').length,text:m[2]});return out}

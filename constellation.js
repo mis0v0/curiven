@@ -277,7 +277,7 @@ function drawBoundaryEdge(parent,edge,a,b){
  const line=nsvg(g,'line',{x1:a.x,y1:a.y,x2:b.x,y2:b.y,stroke:st.color,'stroke-width':st.width,'stroke-linecap':'round','stroke-opacity':.95});if(st.dash)line.setAttribute('stroke-dasharray',st.dash);
  // Draft packs may preview how an achievement would look, always labelled as a non-awarding preview.
  if(ev.preview){nsvg(g,'line',{x1:a.x,y1:a.y,x2:b.x,y2:b.y,stroke:'#ffffff','stroke-width':1.2,'stroke-dasharray':'4 5','stroke-opacity':.8});
-  nsvg(g,'text',{x:(a.x+b.x)/2,y:(a.y+b.y)/2-9,'text-anchor':'middle',class:'atlas-node-label',style:'font-size:12px'},'미리보기 · 성취 아님')}
+  nsvg(g,'text',{x:(a.x+b.x)/2,y:(a.y+b.y)/2-9,'text-anchor':'middle',class:'atlas-node-label'},'미리보기 · 성취 아님').style.fontSize='12px'}
  nsvg(g,'title',{},edge.reason);
  const pick=()=>atlasSelect({boundary:true,topic:false,name:`${edge.names} 경계`,description:edge.reason.replace(/^.*? 경계: /,''),evidence:ev});
  g.addEventListener('click',pick);g.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();pick()}});
